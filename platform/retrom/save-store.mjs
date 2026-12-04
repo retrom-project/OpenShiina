@@ -155,7 +155,10 @@ export class SaveStore {
       }
       const bytes = base64ToBytes(entry.data);
       this.entries.set(relative, {namespace, bytes, encoded: entry.data});
-      if (namespace === "global" && isExplicitSlotFilename(relative)) {
+      if (
+        namespace === "global" &&
+        (isExplicitSlotFilename(relative) || (!isGlobalOnlyFilename(relative) && bytes.length >= monolithicSubstantialDiffBytes))
+      ) {
         this.rollingAutoFiles.add(relative);
       }
     }
@@ -207,10 +210,10 @@ export class SaveStore {
 
     if (copy.length > 0) {
       if (dialogueAdvancedSinceInput) {
-        // Automatic write triggered as a side effect of dialogue advancing (rolling auto-continue
-        // / backlog / read-flag flush): never create a savePoint; any explicit-numbered file
-        // written during dialogue advance is a rolling auto buffer and belongs in global/.
-        if (isExplicitSlotFilename(relative)) {
+        // Automatic write triggered as a side effect of dialogue advancing (rolling auto-continue,
+        // backlog, or compressed system/read-flag container): never create a savePoint; track in
+        // rollingAutoFiles and keep in global/ so later flushes never spam spurious uploads.
+        if (isExplicitSlotFilename(relative) || diff >= monolithicSubstantialDiffBytes) {
           this.rollingAutoFiles.add(relative);
           namespace = "global";
         }

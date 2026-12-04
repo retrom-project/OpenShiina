@@ -212,13 +212,34 @@ test("Bug #6 repro: rolling auto/continue buffer written during dialogue advance
   assert.equal(afterRestore.isSavePoint, false);
   assert.equal(restored.status(5000).changed, false);
 
-  // Bug #6b: even if an explicit-numbered auto file was once written with dialogueAdvanced=false,
-  // observing it later during dialogue advance demotes it cleanly to global/ + rollingAutoFiles.
+  // Bug #6b: even if an explicit-numbered auto file or compressed system/read-flag file (>= 512 B)
+  // was once written with dialogueAdvanced=false, observing it during dialogue advance demotes it
+  // cleanly to global/ + rollingAutoFiles and keeps it there across subsequent writes and restore.
   const store2 = new SaveStore("digest-demote", null);
   store2.markUserInteraction();
   store2.write("game_save_103.bin", new Uint8Array(2048).fill(1), {dialogueAdvancedSinceInput: false, now: 1000});
-  const demoted = store2.write("game_save_103.bin", new Uint8Array(2048).fill(2), {dialogueAdvancedSinceInput: true, now: 2000});
-  assert.equal(demoted.namespace, "global");
-  assert.equal(demoted.isSavePoint, false);
+  store2.write("game_save.bin", new Uint8Array(4096).fill(1), {dialogueAdvancedSinceInput: false, now: 1000});
+  const demoted1 = store2.write("game_save_103.bin", new Uint8Array(2048).fill(2), {dialogueAdvancedSinceInput: true, now: 2000});
+  const demoted2 = store2.write("game_save.bin", new Uint8Array(4096).fill(2), {dialogueAdvancedSinceInput: true, now: 2000});
+  assert.equal(demoted1.namespace, "global");
+  assert.equal(demoted1.isSavePoint, false);
+  assert.equal(demoted2.namespace, "global");
+  assert.equal(demoted2.isSavePoint, false);
   assert.equal(store2.status(2000).progress, false);
+  // Subsequent substantial rewrite of compressed system file with dialogueAdvanced=false still stays in global/!
+  const laterSys = store2.write("game_save.bin", new Uint8Array(4096).fill(3), {dialogueAdvancedSinceInput: false, now: 3000});
+  assert.equal(laterSys.namespace, "global");
+  assert.equal(laterSys.isSavePoint, false);
+  assert.equal(store2.status(3000).progress, false);
+
+  // Restoring global/game_save.bin alongside slots/ keeps game_save.bin in rollingAutoFiles!
+  const restoredSys = new SaveStore("digest-sjs", exported.snapshot);
+  restoredSys.markUserInteraction();
+  const sysAfterRestore = restoredSys.write("game_save.bin", new Uint8Array(2048).fill(0x55), {
+    dialogueAdvancedSinceInput: false,
+    now: 6000,
+  });
+  assert.equal(sysAfterRestore.namespace, "global");
+  assert.equal(sysAfterRestore.isSavePoint, false);
+  assert.equal(restoredSys.status(6000).changed, false);
 });
