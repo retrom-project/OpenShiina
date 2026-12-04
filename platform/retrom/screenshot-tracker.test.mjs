@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {ScreenshotTracker} from "./screenshot-tracker.mjs";
+import {
+  ScreenshotTracker,
+  fingerprintChangeFraction,
+  frameChangeFraction,
+  sampleFrameFingerprint,
+} from "./screenshot-tracker.mjs";
 
 function solidFrame(w, h, r, g, b) {
   const out = new Uint8Array(w * h * 4);
@@ -214,4 +219,33 @@ test("Bug #5b repro: OPTION sample text (0083) followed by SAVE&LOAD tab switch 
   });
   assert.equal(pickedWithoutThumb.source, "pre-menu");
   assert.equal(pickedWithoutThumb.rgba[0], 45);
+});
+
+test("Compact RGB fingerprints match full-frame frameChangeFraction and latch live view on user click", () => {
+  const w = 128;
+  const h = 72;
+  const a = solidFrame(w, h, 30, 80, 140);
+  const b = solidFrame(w, h, 30, 80, 140);
+  for (let i = 0; i < b.length / 2; i += 4) {
+    b[i] = 200;
+    b[i + 1] = 150;
+    b[i + 2] = 40;
+  }
+  const fpA = sampleFrameFingerprint(a);
+  const fpB = sampleFrameFingerprint(b);
+  assert.equal(fingerprintChangeFraction(fpA, fpB), frameChangeFraction(a, b));
+
+  // Typewriter finishes during settle window; user clicks SAVE passing live view -> anchor latches finished text frame
+  const tracker = new ScreenshotTracker();
+  const earlyText = solidFrame(w, h, 40, 60, 100);
+  const fullText = solidFrame(w, h, 40, 160, 100);
+  const menu = solidFrame(w, h, 230, 220, 210);
+  tracker.onFrame(earlyText, w, h, 1.0, 1, 0, true);
+  tracker.onFrame(fullText, w, h, 0.2, 1, 0, true);
+  tracker.onUserInput(false, fullText);
+  tracker.onFrame(menu, w, h, 1.0, 1, 0, true);
+  assert.equal(tracker.inMenu, true);
+  const picked = tracker.selectForSavePoint({liveRgba: menu, width: w, height: h, gameplayEpoch: 1});
+  assert.equal(picked.source, "pre-menu");
+  assert.equal(picked.rgba[1], 160);
 });

@@ -77,12 +77,35 @@ export function splitNamespacedPath(fullPath) {
   return {namespace, relative};
 }
 
-export function countDiffBytes(prev, next) {
+export function bytesEqual(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  const len = a.length;
+  let i = 0;
+  if ((a.byteOffset & 3) === 0 && (b.byteOffset & 3) === 0) {
+    const words = len >>> 2;
+    const wa = new Uint32Array(a.buffer, a.byteOffset, words);
+    const wb = new Uint32Array(b.buffer, b.byteOffset, words);
+    for (let w = 0; w < words; w += 1) {
+      if (wa[w] !== wb[w]) return false;
+    }
+    i = words << 2;
+  }
+  for (; i < len; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+export function countDiffBytes(prev, next, limit = Infinity) {
   if (!prev) return next.length;
   const minLen = Math.min(prev.length, next.length);
   let diff = Math.abs(prev.length - next.length);
+  if (diff >= limit) return diff;
   for (let i = 0; i < minLen; i += 1) {
-    if (prev[i] !== next[i]) diff += 1;
+    if (prev[i] !== next[i]) {
+      diff += 1;
+      if (diff >= limit) return diff;
+    }
   }
   return diff;
 }
@@ -169,6 +192,18 @@ export class SaveStore {
     this.hasUserInteraction = true;
   }
 
+  isLikelyRollingOrGlobal(rawPath) {
+    if (!rawPath) return false;
+    try {
+      const cleaned = String(rawPath).replace(/\\/g, "/");
+      const slash = cleaned.lastIndexOf("/");
+      const leaf = normalizeRelativePath(slash >= 0 ? cleaned.slice(slash + 1) : cleaned);
+      return this.rollingAutoFiles.has(leaf) || isGlobalOnlyFilename(leaf);
+    } catch {
+      return false;
+    }
+  }
+
   checkLimits() {
     let decoded = 0;
     for (const item of this.entries.values()) {
@@ -197,14 +232,14 @@ export class SaveStore {
     const userInteracted = options.userInteracted ?? this.hasUserInteraction;
     const dialogueAdvancedSinceInput = Boolean(options.dialogueAdvancedSinceInput);
     const view = toUint8ArrayView(bytes);
-    const copy = view ? view.slice() : new Uint8Array(bytes);
+    const src = view || new Uint8Array(bytes);
 
     const existing = this.entries.get(relative);
-    const diff = countDiffBytes(existing?.bytes || null, copy);
-    if (existing && diff === 0) {
+    if (existing && bytesEqual(existing.bytes, src)) {
       return {changed: false, isSavePoint: false, namespace: existing.namespace};
     }
 
+    const copy = src.slice();
     let namespace = existing?.namespace || "global";
     let isSavePoint = false;
 
@@ -213,7 +248,11 @@ export class SaveStore {
         // Automatic write triggered as a side effect of dialogue advancing (rolling auto-continue,
         // backlog, or compressed system/read-flag container): never create a savePoint; track in
         // rollingAutoFiles and keep in global/ so later flushes never spam spurious uploads.
-        if (isExplicitSlotFilename(relative) || diff >= monolithicSubstantialDiffBytes) {
+        if (
+          this.rollingAutoFiles.has(relative) ||
+          isExplicitSlotFilename(relative) ||
+          countDiffBytes(existing?.bytes || null, copy, monolithicSubstantialDiffBytes) >= monolithicSubstantialDiffBytes
+        ) {
           this.rollingAutoFiles.add(relative);
           namespace = "global";
         }
@@ -231,7 +270,11 @@ export class SaveStore {
         // - Small post-interaction flushes (< 512 bytes: read pointers / volume / settings)
         //   preserve existing namespace without bumping savePoint!
         const hasRealPayload = countNonZeroBytes(copy, 32) >= 32;
-        if (userInteracted && hasRealPayload && (!existing || diff >= monolithicSubstantialDiffBytes)) {
+        if (
+          userInteracted &&
+          hasRealPayload &&
+          (!existing || countDiffBytes(existing.bytes, copy, monolithicSubstantialDiffBytes) >= monolithicSubstantialDiffBytes)
+        ) {
           namespace = "slots";
           isSavePoint = true;
         }

@@ -1,5 +1,6 @@
 // Retrom OpenShiina host bridge implementing openshiina-host-v1 (GPL-3.0-or-later).
-// All game bytes arrive through Retrom's bounded range reader (readFile, <= 64 KiB per request).
+// All game bytes arrive through Retrom's bounded range reader (readFile, <= 256 KiB per request,
+// aligned 1:1 with retrom-runtime's 256 KiB archiveFetchPolicy window).
 import {attachInput} from "./input.mjs";
 import {openAudio} from "./audio.mjs";
 import {showEditBox, showMessageBox} from "./dialogs.mjs";
@@ -7,7 +8,7 @@ import {SaveStatusSync, isBlobLike, toErrorObject, toUint8ArrayView} from "./rea
 
 export const abi = "openshiina-host-v1";
 
-const READ_CHUNK_LIMIT = 65536;
+const READ_CHUNK_LIMIT = 262144; // 256 KiB aligned with retrom-runtime networkWindowBytes
 const DIALOG_TEXT_BYTES = 16384;
 
 async function rgbaToPngBlob(canvas, rgbaBuffer, width, height) {
@@ -42,7 +43,7 @@ export async function create(options) {
     throw new Error("OPENSHIINA_ISOLATION_REQUIRED");
   }
 
-  // Bounded 64 KiB sync read mailbox: [state, length, 0, 0] + 64 KiB payload
+  // Bounded 256 KiB sync read mailbox: [state, length, completedEngineFrames, 0] + 256 KiB payload
   const readShared = new SharedArrayBuffer(16 + READ_CHUNK_LIMIT);
   const readState = new Int32Array(readShared, 0, 4);
   const readData = new Uint8Array(readShared, 16);
@@ -140,7 +141,8 @@ export async function create(options) {
             ) {
               throw new Error("OPENSHIINA_READ_INVALID");
             }
-            const bytes = await readFile(file.path, message.offset, message.length);
+            const res = readFile(file.path, message.offset, message.length);
+            const bytes = res && typeof res.then === "function" ? await res : res;
             if (stopped || Atomics.load(readState, 0) !== 1) return;
             const view = toUint8ArrayView(bytes);
             if (!view || view.byteLength !== message.length) {
@@ -249,7 +251,7 @@ export async function create(options) {
     readyState = true;
 
     return {
-      frames: () => frames,
+      frames: () => Math.max(frames, Atomics.load(readState, 2) >>> 0),
       status: () => statusSync.status,
       acknowledge: revision => {
         const rev = statusSync.acknowledge(revision);

@@ -9,9 +9,10 @@ get_filename_component(OPENSHIINA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../.." AB
 
 add_subdirectory("${OPENSHIINA_ROOT}/native" "${CMAKE_CURRENT_BINARY_DIR}/native" EXCLUDE_FROM_ALL)
 
-# Deterministic build flags + native WASM exceptions + Emscripten FreeType port
+# Deterministic build flags + native WASM exceptions + Wasm SIMD128 + Emscripten FreeType port
 set(OPENSHIINA_WASM_FLAGS
     -fwasm-exceptions
+    -msimd128
     -sUSE_FREETYPE=1
     "-ffile-prefix-map=${OPENSHIINA_ROOT}=/src"
     "-fdebug-prefix-map=${OPENSHIINA_ROOT}=/src"
@@ -58,6 +59,7 @@ set_target_properties(openshiina_wasm PROPERTIES
 
 target_link_options(openshiina_wasm PRIVATE
     -fwasm-exceptions
+    -msimd128
     -sUSE_FREETYPE=1
     -sMODULARIZE=1
     -sEXPORT_ES6=1

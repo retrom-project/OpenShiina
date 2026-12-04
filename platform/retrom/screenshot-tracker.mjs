@@ -2,6 +2,11 @@
 // Zero per-game rules: combines engine-level full-res thumbnail capture, live dialogue epoch
 // (0083/00A0/00A1), and cumulative-anchor pre-menu state tracking (handles instant AND multi-frame
 // fade-in Save Menus as well as Save Menu UI status text).
+//
+// Performance design: per-frame change detection uses compact ~1.5 KiB sampled RGB fingerprints
+// (reused in-place with zero allocations), avoiding multi-megabyte 1080p frame copies on every tick.
+// Full-resolution RGBA buffers are copied lazily only on dialogue advance, pre-click anchor lock,
+// menu entry, or save capture.
 
 export function isFrameVisuallyNonBlank(rgba) {
   if (!rgba || rgba.length < 16) return false;
@@ -14,6 +19,33 @@ export function isFrameVisuallyNonBlank(rgba) {
     }
   }
   return false;
+}
+
+export function sampleFrameFingerprint(rgba, target = null) {
+  if (!rgba || rgba.length === 0) return new Uint8Array(0);
+  const step = Math.max(4, Math.floor(rgba.length / 2048) * 4);
+  const samples = Math.ceil(rgba.length / step);
+  const byteLen = samples * 3;
+  const out = target && target.length === byteLen ? target : new Uint8Array(byteLen);
+  for (let i = 0, o = 0; i < rgba.length; i += step, o += 3) {
+    out[o] = rgba[i];
+    out[o + 1] = rgba[i + 1];
+    out[o + 2] = rgba[i + 2];
+  }
+  return out;
+}
+
+export function fingerprintChangeFraction(prevFp, nextFp) {
+  if (!prevFp || !nextFp || prevFp.length !== nextFp.length || prevFp.length === 0) return 1;
+  let changed = 0;
+  const samples = (prevFp.length / 3) | 0;
+  for (let i = 0; i < prevFp.length; i += 3) {
+    const dr = Math.abs(prevFp[i] - nextFp[i]);
+    const dg = Math.abs(prevFp[i + 1] - nextFp[i + 1]);
+    const db = Math.abs(prevFp[i + 2] - nextFp[i + 2]);
+    if (dr + dg + db > 36) changed += 1;
+  }
+  return samples > 0 ? changed / samples : 0;
 }
 
 export function frameChangeFraction(prev, next) {
@@ -46,10 +78,13 @@ export class ScreenshotTracker {
     this.messagesSeen = 0;
     this.inMenu = false;
     this.preMenuRgba = null;
-    this.menuRgba = null;
+    this.preMenuFp = null;
+    this.menuFp = null;
     this.gameplayAnchorRgba = null;
-    this.lastGameplayRgba = null;
-    this.lastRenderedRgba = null;
+    this.gameplayAnchorFp = null;
+    this.lastRenderedFp = null;
+    this.scratchFp = null;
+    this.dirtySinceAnchor = false;
     this.settleFrames = 0;
     this.pendingMenuFrames = 0;
     this.pendingGameplayExitFrames = 0;
@@ -61,10 +96,13 @@ export class ScreenshotTracker {
     this.height = height;
     this.inMenu = false;
     this.preMenuRgba = null;
-    this.menuRgba = null;
+    this.preMenuFp = null;
+    this.menuFp = null;
     this.gameplayAnchorRgba = null;
-    this.lastGameplayRgba = null;
-    this.lastRenderedRgba = null;
+    this.gameplayAnchorFp = null;
+    this.lastRenderedFp = null;
+    this.scratchFp = null;
+    this.dirtySinceAnchor = false;
     this.settleFrames = 0;
     this.pendingMenuFrames = 0;
     this.pendingGameplayExitFrames = 0;
@@ -77,7 +115,7 @@ export class ScreenshotTracker {
    * - Arms menu-trigger detection on right-click / Escape when not already in a menu.
    * - Inside a menu, never overwrites preMenuRgba.
    */
-  onUserInput(isMenuTrigger = false) {
+  onUserInput(isMenuTrigger = false, liveRgba = null) {
     if (this.inMenu) {
       // Clicking inside a menu (e.g. switching OPTION -> SAVE&LOAD tab) must never combine
       // an earlier sample-text 0083 with the tab switch to falsely exit inMenu!
@@ -85,8 +123,21 @@ export class ScreenshotTracker {
       return;
     }
     if (this.messagesSeen > 0) {
-      if (this.settleFrames > 0 && this.lastGameplayRgba) {
-        this.gameplayAnchorRgba = copyInto(this.gameplayAnchorRgba, this.lastGameplayRgba);
+      if (
+        liveRgba &&
+        liveRgba.length === this.width * this.height * 4 &&
+        (this.settleFrames > 0 || this.dirtySinceAnchor || !this.gameplayAnchorRgba) &&
+        isFrameVisuallyNonBlank(liveRgba)
+      ) {
+        const curFp = sampleFrameFingerprint(liveRgba, this.scratchFp);
+        this.scratchFp = curFp;
+        if (!this.gameplayAnchorFp || fingerprintChangeFraction(this.gameplayAnchorFp, curFp) >= 0.005) {
+          this.gameplayAnchorRgba = copyInto(this.gameplayAnchorRgba, liveRgba);
+          this.gameplayAnchorFp = copyInto(this.gameplayAnchorFp, curFp);
+        }
+        this.dirtySinceAnchor = false;
+      }
+      if (this.settleFrames > 0) {
         this.settleFrames = 0;
       }
       if (isMenuTrigger) {
@@ -95,8 +146,8 @@ export class ScreenshotTracker {
     }
   }
 
-  onMenuTrigger() {
-    this.onUserInput(true);
+  onMenuTrigger(liveRgba = null) {
+    this.onUserInput(true, liveRgba);
   }
 
   /**
@@ -119,42 +170,47 @@ export class ScreenshotTracker {
       return;
     }
 
+    const curFp = sampleFrameFingerprint(rgba, this.scratchFp);
+    this.scratchFp = curFp;
+
     if (this.inMenu) {
       if (gameplayAdvanced) {
         this.messagesSeen = gpEpoch;
         this.pendingGameplayExitFrames = 20;
       }
-      const returnedToGameplay = Boolean(this.preMenuRgba && frameChangeFraction(this.preMenuRgba, rgba) < 0.18);
+      const returnedToGameplay = Boolean(this.preMenuFp && fingerprintChangeFraction(this.preMenuFp, curFp) < 0.18);
       // Only treat a gameplayEpoch increment as exiting the menu if the screen visually leaves
       // the menu within a short window (e.g. Load Slot jumps/fades to another scene); UI sample
       // text or status text drawn via 0083 while the menu stays on screen expires cleanly and
       // never wipes preMenuRgba or engineThumb on a later sub-tab switch (e.g. OPTION -> SAVE&LOAD).
       const leftMenuViaGameplay =
-        this.pendingGameplayExitFrames > 0 && (!this.menuRgba || frameChangeFraction(this.menuRgba, rgba) >= 0.25);
+        this.pendingGameplayExitFrames > 0 && (!this.menuFp || fingerprintChangeFraction(this.menuFp, curFp) >= 0.25);
 
       if (returnedToGameplay || leftMenuViaGameplay) {
         this.inMenu = false;
         this.preMenuRgba = null;
-        this.menuRgba = null;
+        this.preMenuFp = null;
+        this.menuFp = null;
         this.pendingMenuFrames = 0;
         this.pendingGameplayExitFrames = 0;
         this.messagesSeen = Math.max(this.messagesSeen, gpEpoch);
         this.invalidatedThumbEpoch = Math.max(this.invalidatedThumbEpoch, thumbEpoch);
         this.settleFrames = leftMenuViaGameplay ? 30 : 0;
         this.gameplayAnchorRgba = copyInto(this.gameplayAnchorRgba, rgba);
-        this.lastGameplayRgba = copyInto(this.lastGameplayRgba, rgba);
-        this.lastRenderedRgba = copyInto(this.lastRenderedRgba, rgba);
+        this.gameplayAnchorFp = copyInto(this.gameplayAnchorFp, curFp);
+        this.lastRenderedFp = copyInto(this.lastRenderedFp, curFp);
+        this.dirtySinceAnchor = false;
         return;
       }
 
       if (this.pendingGameplayExitFrames > 0) {
         this.pendingGameplayExitFrames -= 1;
       }
-      // Track the settled menu frame (including sub-tab switches), unless awaiting a load-exit fade.
-      if (this.pendingGameplayExitFrames === 0 && (!this.menuRgba || dirtyAreaRatio >= 0.45)) {
-        this.menuRgba = copyInto(this.menuRgba, rgba);
+      // Track the settled menu fingerprint (including sub-tab switches), unless awaiting a load-exit fade.
+      if (this.pendingGameplayExitFrames === 0 && (!this.menuFp || dirtyAreaRatio >= 0.45)) {
+        this.menuFp = copyInto(this.menuFp, curFp);
       }
-      this.lastRenderedRgba = copyInto(this.lastRenderedRgba, rgba);
+      this.lastRenderedFp = copyInto(this.lastRenderedFp, curFp);
       return;
     }
 
@@ -165,23 +221,25 @@ export class ScreenshotTracker {
       this.settleFrames = 30;
       this.invalidatedThumbEpoch = Math.max(this.invalidatedThumbEpoch, thumbEpoch);
       this.gameplayAnchorRgba = copyInto(this.gameplayAnchorRgba, rgba);
-      this.lastGameplayRgba = copyInto(this.lastGameplayRgba, rgba);
-      this.lastRenderedRgba = copyInto(this.lastRenderedRgba, rgba);
+      this.gameplayAnchorFp = copyInto(this.gameplayAnchorFp, curFp);
+      this.lastRenderedFp = copyInto(this.lastRenderedFp, curFp);
+      this.dirtySinceAnchor = false;
       return;
     }
 
-    if (this.messagesSeen > 0 && hasUserInteraction && this.gameplayAnchorRgba) {
-      const stepFrac = this.lastRenderedRgba ? frameChangeFraction(this.lastRenderedRgba, rgba) : 0;
-      const anchorFrac = frameChangeFraction(this.gameplayAnchorRgba, rgba);
+    if (this.messagesSeen > 0 && hasUserInteraction && this.gameplayAnchorFp) {
+      const stepFrac = this.lastRenderedFp ? fingerprintChangeFraction(this.lastRenderedFp, curFp) : 0;
+      const anchorFrac = fingerprintChangeFraction(this.gameplayAnchorFp, curFp);
       const triggeredMenu = this.pendingMenuFrames > 0 && (stepFrac >= 0.12 || anchorFrac >= 0.15);
       const fadedIntoMenu = this.settleFrames === 0 && anchorFrac >= 0.3;
       const suddenScreenMenu = dirtyAreaRatio >= 0.5 && stepFrac >= 0.35;
       if (triggeredMenu || fadedIntoMenu || suddenScreenMenu) {
         this.inMenu = true;
-        this.preMenuRgba = this.gameplayAnchorRgba.slice();
-        this.menuRgba = rgba.slice();
+        this.preMenuRgba = copyInto(this.preMenuRgba, this.gameplayAnchorRgba);
+        this.preMenuFp = copyInto(this.preMenuFp, this.gameplayAnchorFp);
+        this.menuFp = copyInto(this.menuFp, curFp);
         this.pendingMenuFrames = 0;
-        this.lastRenderedRgba = copyInto(this.lastRenderedRgba, rgba);
+        this.lastRenderedFp = copyInto(this.lastRenderedFp, curFp);
         return;
       }
     }
@@ -190,15 +248,22 @@ export class ScreenshotTracker {
       this.pendingMenuFrames -= 1;
     }
     if (this.messagesSeen > 0) {
-      this.lastGameplayRgba = copyInto(this.lastGameplayRgba, rgba);
+      this.dirtySinceAnchor = true;
       if (this.settleFrames > 0) {
         this.settleFrames -= 1;
-        this.gameplayAnchorRgba = copyInto(this.gameplayAnchorRgba, rgba);
+        // Snapshot the settled gameplay anchor once when the settle window finishes (avoiding 30× 8.3 MB copies).
+        if (this.settleFrames === 0) {
+          this.gameplayAnchorRgba = copyInto(this.gameplayAnchorRgba, rgba);
+          this.gameplayAnchorFp = copyInto(this.gameplayAnchorFp, curFp);
+          this.dirtySinceAnchor = false;
+        }
       } else if (!this.gameplayAnchorRgba) {
         this.gameplayAnchorRgba = copyInto(this.gameplayAnchorRgba, rgba);
+        this.gameplayAnchorFp = copyInto(this.gameplayAnchorFp, curFp);
+        this.dirtySinceAnchor = false;
       }
     }
-    this.lastRenderedRgba = copyInto(this.lastRenderedRgba, rgba);
+    this.lastRenderedFp = copyInto(this.lastRenderedFp, curFp);
   }
 
   /**
@@ -248,21 +313,13 @@ export class ScreenshotTracker {
       };
     }
 
-    // Priority 4/5: Fallback to last known non-blank gameplay / rendered frame if mid-fade black.
-    if (this.lastGameplayRgba && this.width > 0 && this.height > 0 && isFrameVisuallyNonBlank(this.lastGameplayRgba)) {
+    // Priority 4: Fallback to last latched non-blank gameplay anchor if mid-fade black.
+    if (this.gameplayAnchorRgba && this.width > 0 && this.height > 0 && isFrameVisuallyNonBlank(this.gameplayAnchorRgba)) {
       return {
-        rgba: this.lastGameplayRgba.slice(),
+        rgba: this.gameplayAnchorRgba.slice(),
         width: this.width,
         height: this.height,
         source: "last-gameplay",
-      };
-    }
-    if (this.lastRenderedRgba && this.width > 0 && this.height > 0 && isFrameVisuallyNonBlank(this.lastRenderedRgba)) {
-      return {
-        rgba: this.lastRenderedRgba.slice(),
-        width: this.width,
-        height: this.height,
-        source: "last-rendered",
       };
     }
     return null;

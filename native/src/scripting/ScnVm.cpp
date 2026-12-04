@@ -98,6 +98,25 @@ uint8_t* ScnVm::Bytes(int address, int length)
     return m_memory->Block(uint32_t(address), length);
 }
 
+void ScnVm::EnsureRows(int start, int stride, int rows, int rowBytes)
+{
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    if (rows <= 0 || rowBytes <= 0)
+        return;
+    int64_t a = uint32_t(start);
+    int64_t b = a + int64_t(rows - 1) * int64_t(stride);
+    int64_t lo = std::min(a, b);
+    int64_t hi = std::max(a, b) + rowBytes;
+    if (lo >= 0 && hi > lo && hi <= ScnAddressSpace::Size && (hi - lo) <= (256ll << 20))
+        m_memory->Block(uint32_t(lo), hi - lo);
+#else
+    (void)start;
+    (void)stride;
+    (void)rows;
+    (void)rowBytes;
+#endif
+}
+
 // Blocks go a piece of memory at a time (to the top of the 4 GB); past the top they go on at
 // address 0, as 32-bit addresses do
 
@@ -138,8 +157,14 @@ void ScnVm::ReadBytes(int address, uint8_t* bytes, int length)
 const uint8_t* ScnVm::ReadView(int address, int length, openshiina::Bytes& spare, int avoid, int avoidLength)
 {
     bool apart = avoidLength <= 0 || int64_t(address) + length <= avoid || int64_t(avoid) + avoidLength <= address;
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    if (apart && length > 0 && IsContiguous(address, length))
+        if (const uint8_t* direct = m_memory->TryBlock(uint32_t(address), length))
+            return direct;
+#else
     if (apart && IsContiguous(address, length))
         return Bytes(address, length);
+#endif
     if (spare.size() < size_t(length))
         spare.resize(size_t(length));
     ReadBytes(address, spare.data(), length);
@@ -209,6 +234,17 @@ void ScnVm::MoveMemory(int dst, int src, int count)
     if (count <= 0 || dst == src)
         return;
 #ifdef OPENSHIINA_PORTABLE_MEMORY
+    if (IsContiguous(dst, count) && IsContiguous(src, count))
+    {
+        if (const uint8_t* srcPtr = m_memory->TryBlock(uint32_t(src), count))
+        {
+            if (uint8_t* dstPtr = m_memory->TryBlockMutable(uint32_t(dst), count))
+            {
+                std::memmove(dstPtr, srcPtr, size_t(count));
+                return;
+            }
+        }
+    }
     constexpr int kChunk = 1 << 16;
     uint8_t buf[kChunk];
     uint32_t uDst = uint32_t(dst), uSrc = uint32_t(src);

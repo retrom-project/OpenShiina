@@ -542,6 +542,7 @@ struct Scale32Rows
     ScaleRow First, Whole, Last;
     std::vector<uint64_t> AccLo, AccHi;
     std::vector<int> Clear;
+    openshiina::Bytes FirstSpare, RowSpare, LastSpare;
 };
 
 thread_local Scale32Work t_scale32;
@@ -750,6 +751,7 @@ bool ScnVm::Scale32(int dst, int dstPitch, int dl, int dt, int dr, int db, int s
     // Rows are independent: they run on several cores (the result does not depend on it). The work is
     // the source's pixels as much as the destination's (a whole screen from one twice its size: 1.9
     // million read for 480,000 written)
+    EnsureRows(dstRow, dstPitch, int(nr), int(nc) * 4);
     ParallelRows::For(int(nr), std::max(int64_t(nr) * int64_t(nc), int64_t(width) * int64_t(work.RowY[nr])), [&](int from, int to) {
         auto& b = t_scale32Rows;
         // (one pixel of zeros past the row: the vectors' lanes)
@@ -773,15 +775,15 @@ bool ScnVm::Scale32(int dst, int dstPitch, int dl, int dt, int dr, int db, int s
                 std::optional<Words> sharedFirst, sharedLast;
                 if (!ownLoop && !carried.empty())
                     sharedFirst = carried[r].first, sharedLast = carried[r].second;
-                const uint8_t* firstBytes = hasFirst ? Bytes(srcX + p++ * srcPitch, bytes) : nullptr;
+                const uint8_t* firstBytes = hasFirst ? ReadView(srcX + p++ * srcPitch, bytes, b.FirstSpare) : nullptr;
                 if (e.Count > 0)
                 {
                     std::fill(b.Sum.begin(), b.Sum.end(), uint16_t(0));
                     std::fill(b.And.begin(), b.And.end(), uint8_t(0xFF));
                     for (int k = 0; k < e.Count; k++)
-                        AddRow(Bytes(srcX + p++ * srcPitch, bytes), size_t(bytes), b.Sum, b.And);
+                        AddRow(ReadView(srcX + p++ * srcPitch, bytes, b.RowSpare), size_t(bytes), b.Sum, b.And);
                 }
-                const uint8_t* lastBytes = hasLast ? Bytes(srcX + p * srcPitch, bytes) : nullptr;
+                const uint8_t* lastBytes = hasLast ? ReadView(srcX + p * srcPitch, bytes, b.LastSpare) : nullptr;
                 uint8_t* output = Bytes(dstRow + int(r) * dstPitch, int(nc) * 4);
                 const uint16_t* sums = e.Count > 0 ? b.Sum.data() : nullptr;
                 // (column 0 by ScaleRowDirect: its quirks; the rest as vectors)
@@ -813,17 +815,17 @@ bool ScnVm::Scale32(int dst, int dstPitch, int dl, int dt, int dr, int db, int s
             // wrap) and the AND of their bytes (byte 3 tells whether every one is opaque); the source
             // rows are read in place, then the destination row written
             if (hasFirst)
-                b.First.Set(Bytes(srcX + p++ * srcPitch, bytes), work.ColShape);
+                b.First.Set(ReadView(srcX + p++ * srcPitch, bytes, b.FirstSpare), work.ColShape);
             if (e.Count > 0)
             {
                 std::fill(b.Sum.begin(), b.Sum.end(), uint16_t(0));
                 std::fill(b.And.begin(), b.And.end(), uint8_t(0xFF));
                 for (int k = 0; k < e.Count; k++)
-                    AddRow(Bytes(srcX + p++ * srcPitch, bytes), size_t(bytes), b.Sum, b.And);
+                    AddRow(ReadView(srcX + p++ * srcPitch, bytes, b.RowSpare), size_t(bytes), b.Sum, b.And);
                 b.Whole.Set(b.Sum, b.And, work.ColShape);
             }
             if (hasLast)
-                b.Last.Set(Bytes(srcX + p * srcPitch, bytes), work.ColShape);
+                b.Last.Set(ReadView(srcX + p * srcPitch, bytes, b.LastSpare), work.ColShape);
 
             // the general loop's register copy of the shared first column (see the top)
             bool ownLoop = e.Flags == 0xC0 && e.Count <= 1;

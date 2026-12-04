@@ -105,16 +105,45 @@ Bytes Pk02Archive::OpenEntry(const Pk02Entry& entry)
     Bytes raw;
     {
         std::lock_guard<std::mutex> lock(m_lock);
+        auto it = m_cacheIndex.find(entry.Offset);
+        if (it != m_cacheIndex.end())
+        {
+            m_cacheLru.splice(m_cacheLru.begin(), m_cacheLru, it->second);
+            return it->second->second;
+        }
         raw = File->ReadBytes(entry.Offset, static_cast<uint32_t>(entry.CompressedSize));
     }
-    if (entry.Kind == 0 || raw.size() < 4 || LittleEndian::ToUInt32(raw.data()) != kZstdMagic)
-        return raw;
 
-    Bytes out(static_cast<size_t>(entry.UnpackedSize));
-    size_t got = ZSTD_decompress(out.data(), out.size(), raw.data(), raw.size());
-    if (ZSTD_isError(got))
-        throw InvalidDataError(std::string("PK02 Zstd decompression failed: ") + ZSTD_getErrorName(got));
-    out.resize(got);
+    Bytes out;
+    if (entry.Kind == 0 || raw.size() < 4 || LittleEndian::ToUInt32(raw.data()) != kZstdMagic)
+    {
+        out = std::move(raw);
+    }
+    else
+    {
+        out.resize(static_cast<size_t>(entry.UnpackedSize));
+        size_t got = ZSTD_decompress(out.data(), out.size(), raw.data(), raw.size());
+        if (ZSTD_isError(got))
+            throw InvalidDataError(std::string("PK02 Zstd decompression failed: ") + ZSTD_getErrorName(got));
+        out.resize(got);
+    }
+
+    if (out.size() > 0 && out.size() <= kMaxCachedEntryBytes)
+    {
+        std::lock_guard<std::mutex> lock(m_lock);
+        if (m_cacheIndex.find(entry.Offset) == m_cacheIndex.end())
+        {
+            while (m_cacheBytes + out.size() > kMaxCacheBytes && !m_cacheLru.empty())
+            {
+                m_cacheBytes -= m_cacheLru.back().second.size();
+                m_cacheIndex.erase(m_cacheLru.back().first);
+                m_cacheLru.pop_back();
+            }
+            m_cacheLru.emplace_front(entry.Offset, out);
+            m_cacheIndex[entry.Offset] = m_cacheLru.begin();
+            m_cacheBytes += out.size();
+        }
+    }
     return out;
 }
 

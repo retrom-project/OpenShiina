@@ -120,8 +120,42 @@ bool IsAllZero(const uint8_t* data, size_t n)
 
 } // namespace
 
+void ScnAddressSpace::RecomputeWatchBounds()
+{
+    uint64_t lo = UINT64_MAX, hi = 0;
+    for (int i = 0; i < kMaxWatches; i++)
+    {
+        if ((m_activeWatchMask & (1u << i)) != 0 && m_watches[i].Valid)
+        {
+            if (m_watches[i].Start < lo)
+                lo = m_watches[i].Start;
+            if (m_watches[i].End > hi)
+                hi = m_watches[i].End;
+        }
+    }
+    m_watchMinStart = lo;
+    m_watchMaxEnd = hi;
+}
+
+void ScnAddressSpace::NotifyWriteSlow(uint64_t start, uint64_t end)
+{
+    bool changed = false;
+    for (int i = 0; i < kMaxWatches; i++)
+    {
+        if ((m_activeWatchMask & (1u << i)) != 0 && start < m_watches[i].End && end > m_watches[i].Start)
+        {
+            m_watches[i].Valid = false;
+            m_activeWatchMask &= ~(1u << i);
+            changed = true;
+        }
+    }
+    if (changed)
+        RecomputeWatchBounds();
+}
+
 void ScnAddressSpace::WriteBytes(uint32_t address, const uint8_t* src, int64_t length)
 {
+    NotifyWriteWrapped(address, length);
     while (length > 0)
     {
         uint32_t off = address & uint32_t(kPartSize - 1);
@@ -149,6 +183,7 @@ void ScnAddressSpace::FillBytes(uint32_t address, int64_t length, uint8_t value)
 {
     if (length <= 0)
         return;
+    NotifyWriteWrapped(address, length);
     if (value == 0)
     {
         int64_t first = std::min(length, Size - int64_t(address));
@@ -186,6 +221,9 @@ uint8_t* ScnAddressSpace::EnsureSpan(uint32_t address, int64_t length)
 
     int spanStart = first;
     int spanEnd = last + 1;
+    int existingSpanPages = 0;
+    int existingMinStart = kParts;
+    int existingMaxEnd = 0;
     // Expand to enclose any overlapping already-allocated spans so we preserve contiguous ownership.
     for (;;)
     {
@@ -201,12 +239,43 @@ uint8_t* ScnAddressSpace::EnsureSpan(uint32_t address, int64_t length)
                     nextStart = op;
                 if (oe > nextEnd)
                     nextEnd = oe;
+                if (op < existingMinStart)
+                    existingMinStart = op;
+                if (oe > existingMaxEnd)
+                    existingMaxEnd = oe;
+                if (m_pages[op].SpanPages > existingSpanPages)
+                    existingSpanPages = m_pages[op].SpanPages;
             }
         }
         if (nextStart == spanStart && nextEnd == spanEnd)
             break;
         spanStart = nextStart;
         spanEnd = nextEnd;
+    }
+
+    // Geometric growth when extending an already-committed span into adjacent uncommitted pages:
+    // turns sequential row-by-row page boundary crossings from O(N^2) into O(N) amortized, while
+    // never swallowing unrelated committed spans ahead and leaving fresh spans exact-sized.
+    if (existingSpanPages > 0)
+    {
+        constexpr int kMaxGrowthStepPages = 256; // <= 16 MiB step
+        int growStep = std::min(existingSpanPages, kMaxGrowthStepPages);
+        if (spanEnd > existingMaxEnd)
+        {
+            int targetEnd = std::min(kParts, existingMaxEnd + std::max(spanEnd - existingMaxEnd, growStep));
+            int p = spanEnd;
+            while (p < targetEnd && !m_pages[p].Ptr)
+                p++;
+            spanEnd = p;
+        }
+        else if (spanStart < existingMinStart)
+        {
+            int targetStart = std::max(0, existingMinStart - std::max(existingMinStart - spanStart, growStep));
+            int p = spanStart;
+            while (p > targetStart && !m_pages[p - 1].Ptr)
+                p--;
+            spanStart = p;
+        }
     }
 
     int pages = spanEnd - spanStart;
@@ -262,6 +331,7 @@ void ScnAddressSpace::Discard(uint32_t address, int64_t length)
     int64_t start = address, end = std::min(start + length, Size);
     if (end <= start)
         return;
+    NotifyWrite(uint64_t(start), uint64_t(end));
     std::lock_guard lock(m_commitLock);
     for (int64_t pos = start; pos < end;)
     {
@@ -288,7 +358,20 @@ void ScnAddressSpace::Discard(uint32_t address, int64_t length)
         else
         {
             int64_t segEnd = std::min(end, spanEndAddr);
-            std::memset(m_pages[op].Owner + (pos - spanStartAddr), 0, size_t(segEnd - pos));
+            uint8_t* owner = m_pages[op].Owner;
+            std::memset(owner + (pos - spanStartAddr), 0, size_t(segEnd - pos));
+            // If the remaining prefix/suffix of this span is entirely zero (e.g. untouched geometric
+            // slack pages), release the whole span back to the allocator so uncommitted pages stay free.
+            if (IsAllZero(owner, size_t(pos - spanStartAddr))
+                && IsAllZero(owner + (segEnd - spanStartAddr), size_t(spanEndAddr - segEnd)))
+            {
+                if (BeforeRelease)
+                    BeforeRelease(owner, spanEndAddr - spanStartAddr);
+                std::free(owner);
+                for (int k = op; k < op + sp; k++)
+                    m_pages[k] = PageEntry{};
+                m_committedParts -= sp;
+            }
             pos = segEnd;
         }
     }

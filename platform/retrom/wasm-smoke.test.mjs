@@ -46,8 +46,14 @@ test("compiled openshiina_wasm initializes VFS, save isolation, and error report
   assert.equal(wasm._osi_save_count(), 1);
   assert.equal(wasm.UTF8ToString(wasm._osi_save_path(0)), "save01.dat");
   assert.equal(wasm._osi_save_size(0), payload.length);
+  const v1 = wasm._osi_save_version(0) >>> 0;
+  assert.ok(v1 > 0);
   const outPtr = wasm._osi_save_data(0);
   assert.deepEqual(wasm.HEAPU8.slice(outPtr, outPtr + payload.length), payload);
+
+  // Wasm SIMD128 Scale32Sse + Sprite vector lanes MUST match x86 SSE2 bit-for-bit across 200k vectors
+  const vecReport = wasm.UTF8ToString(wasm._osi_check_vector_lanes());
+  assert.equal(vecReport, "", `Wasm SIMD vector lane mismatch: ${vecReport}`);
 
   // Creating engine on empty game folder must fail cleanly with a descriptive error
   const encPtr = wasm._malloc(5);

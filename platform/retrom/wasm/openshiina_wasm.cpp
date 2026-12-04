@@ -12,11 +12,15 @@
 #include <vector>
 
 #include <emscripten/emscripten.h>
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
 
 #include "WebFonts.h"
 #include "io/Binary.h"
 #include "openshiina.h"
 #include "platform/Files.h"
+#include "scripting/ScnVm.h"
 #include "text/Text.h"
 
 namespace openshiina::web {
@@ -35,7 +39,7 @@ extern const size_t kEmbeddedDataCount;
 
 } // namespace openshiina::web
 
-// Synchronous JS host callbacks inside worker.mjs (all bounded <= 64 KiB for reads).
+// Synchronous JS host callbacks inside worker.mjs (all bounded <= 256 KiB for reads).
 EM_JS(uint32_t, js_read_game_range, (int32_t fileId, double offset, uint8_t* dst, uint32_t count), {
     const host = globalThis.__openshiinaHost;
     if (!host || typeof host.readRange !== "function") return 0;
@@ -125,6 +129,12 @@ public:
         int64_t Size = 0;
     };
 
+    struct SaveEntry
+    {
+        Bytes Data;
+        uint32_t Version = 0;
+    };
+
     WasmVirtualFs() { Reset(); }
 
     void Reset()
@@ -135,6 +145,7 @@ public:
         m_saveFiles.clear();
         m_saveOrder.clear();
         m_nextFileId = 0;
+        m_nextSaveVersion = 1;
     }
 
     int32_t AddGameFile(const std::string& relPath, int64_t sizeBytes)
@@ -161,13 +172,15 @@ public:
             key = key.substr(slash + 1);
         if (key.empty())
             return;
-        m_saveFiles[key].assign(data, data + size);
+        auto& entry = m_saveFiles[key];
+        entry.Data.assign(data, data + size);
+        entry.Version = m_nextSaveVersion++;
         RebuildSaveOrder();
     }
 
     const std::vector<std::string>& SaveOrder() const { return m_saveOrder; }
 
-    const Bytes* GetSaveData(const std::string& key) const
+    const SaveEntry* GetSaveEntry(const std::string& key) const
     {
         auto it = m_saveFiles.find(key);
         return it == m_saveFiles.end() ? nullptr : &it->second;
@@ -218,7 +231,7 @@ public:
         {
             std::string key = SaveLeafKey(n);
             auto it = m_saveFiles.find(key);
-            return it == m_saveFiles.end() ? std::nullopt : std::optional<int64_t>(int64_t(it->second.size()));
+            return it == m_saveFiles.end() ? std::nullopt : std::optional<int64_t>(int64_t(it->second.Data.size()));
         }
         auto it = m_gameFiles.find(n);
         return it == m_gameFiles.end() ? std::nullopt : std::optional<int64_t>(it->second.Size);
@@ -291,10 +304,10 @@ public:
         {
             std::string key = SaveLeafKey(n);
             auto it = m_saveFiles.find(key);
-            if (it == m_saveFiles.end() || offset >= int64_t(it->second.size()))
+            if (it == m_saveFiles.end() || offset >= int64_t(it->second.Data.size()))
                 return 0;
-            uint32_t avail = static_cast<uint32_t>(std::min<int64_t>(count, int64_t(it->second.size()) - offset));
-            std::memcpy(dst, it->second.data() + offset, avail);
+            uint32_t avail = static_cast<uint32_t>(std::min<int64_t>(count, int64_t(it->second.Data.size()) - offset));
+            std::memcpy(dst, it->second.Data.data() + offset, avail);
             return avail;
         }
         auto it = m_gameFiles.find(n);
@@ -304,7 +317,7 @@ public:
         uint32_t done = 0;
         while (done < avail)
         {
-            uint32_t chunk = std::min<uint32_t>(avail - done, 65536u);
+            uint32_t chunk = std::min<uint32_t>(avail - done, 262144u);
             uint32_t got = js_read_game_range(it->second.FileId, static_cast<double>(offset + done), dst + done, chunk);
             done += got;
             if (got < chunk)
@@ -321,7 +334,9 @@ public:
         std::string key = SaveLeafKey(n);
         if (key.empty())
             return false;
-        m_saveFiles[key].assign(data, data + size);
+        auto& entry = m_saveFiles[key];
+        entry.Data.assign(data, data + size);
+        entry.Version = m_nextSaveVersion++;
         RebuildSaveOrder();
         return true;
     }
@@ -348,6 +363,7 @@ public:
         if (it == m_saveFiles.end() || kt.empty())
             return false;
         m_saveFiles[kt] = std::move(it->second);
+        m_saveFiles[kt].Version = m_nextSaveVersion++;
         m_saveFiles.erase(it);
         RebuildSaveOrder();
         return true;
@@ -392,10 +408,11 @@ private:
 
     std::map<std::string, GameEntry> m_gameFiles;
     std::set<std::string> m_gameDirs;
-    std::map<std::string, Bytes> m_saveFiles;
+    std::map<std::string, SaveEntry> m_saveFiles;
     std::vector<std::string> m_saveOrder;
     std::map<std::string, Bytes> m_dataCache;
     int32_t m_nextFileId = 0;
+    uint32_t m_nextSaveVersion = 1;
 };
 
 WasmVirtualFs g_vfs;
@@ -587,7 +604,17 @@ EMSCRIPTEN_KEEPALIVE int32_t osi_picture_rgba(int32_t* rectOut, int32_t forceFul
     {
         const uint8_t* src = bgr + size_t(y) * size_t(stride) + size_t(l) * 3u;
         uint8_t* dst = g_rgbaFrame.data() + (size_t(y) * size_t(w) + size_t(l)) * 4u;
-        for (int32_t x = l; x < r; ++x, src += 3, dst += 4)
+        int32_t x = l;
+#if defined(__wasm_simd128__)
+        const v128_t kOpaque = wasm_u8x16_const_splat(255);
+        for (; x + 6 <= r; x += 4, src += 12, dst += 16)
+        {
+            v128_t v = wasm_v128_load(src);
+            v128_t rgba = wasm_i8x16_shuffle(v, kOpaque, 2, 1, 0, 16, 5, 4, 3, 16, 8, 7, 6, 16, 11, 10, 9, 16);
+            wasm_v128_store(dst, rgba);
+        }
+#endif
+        for (; x < r; ++x, src += 3, dst += 4)
         {
             dst[0] = src[2]; // R
             dst[1] = src[1]; // G
@@ -684,8 +711,8 @@ EMSCRIPTEN_KEEPALIVE int32_t osi_save_size(int32_t idx)
     const auto& order = g_vfs.SaveOrder();
     if (idx < 0 || size_t(idx) >= order.size())
         return 0;
-    const Bytes* b = g_vfs.GetSaveData(order[size_t(idx)]);
-    return b ? int32_t(b->size()) : 0;
+    const auto* e = g_vfs.GetSaveEntry(order[size_t(idx)]);
+    return e ? int32_t(e->Data.size()) : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE const uint8_t* osi_save_data(int32_t idx)
@@ -693,8 +720,23 @@ EMSCRIPTEN_KEEPALIVE const uint8_t* osi_save_data(int32_t idx)
     const auto& order = g_vfs.SaveOrder();
     if (idx < 0 || size_t(idx) >= order.size())
         return nullptr;
-    const Bytes* b = g_vfs.GetSaveData(order[size_t(idx)]);
-    return (b && !b->empty()) ? b->data() : nullptr;
+    const auto* e = g_vfs.GetSaveEntry(order[size_t(idx)]);
+    return (e && !e->Data.empty()) ? e->Data.data() : nullptr;
+}
+
+EMSCRIPTEN_KEEPALIVE uint32_t osi_save_version(int32_t idx)
+{
+    const auto& order = g_vfs.SaveOrder();
+    if (idx < 0 || size_t(idx) >= order.size())
+        return 0;
+    const auto* e = g_vfs.GetSaveEntry(order[size_t(idx)]);
+    return e ? e->Version : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE const char* osi_check_vector_lanes()
+{
+    g_reportScratch = openshiina::scripting::ScnVm::CheckVectorLanes();
+    return g_reportScratch.c_str();
 }
 
 } // extern "C"

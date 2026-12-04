@@ -101,6 +101,7 @@ void ScnVm::BlendRows(int dst, int source, int source2, int a, int b, int width,
     // read whole before it is written, as the x86 code reads ahead
     auto shifted = [&](int from) { return from != dst && std::abs(int64_t(from) - dst) < rowBytes; };
     bool copyA = shifted(source), copyB = !level && shifted(source2);
+    EnsureRows(dst, pitch, height, rowBytes);
     auto rows = [&](int from, int to) {
         openshiina::Bytes bufferA(copyA ? size_t(rowBytes) : 0), bufferB(copyB ? size_t(rowBytes) : 0);
         for (int y = from; y < to; y++)
@@ -113,7 +114,7 @@ void ScnVm::BlendRows(int dst, int source, int source2, int a, int b, int width,
                 rowA = bufferA.data();
             }
             else
-                rowA = Bytes(source + y * pitch, rowBytes);
+                rowA = ReadView(source + y * pitch, rowBytes, bufferA);
             const uint8_t* rowB = nullptr;
             if (!level)
             {
@@ -123,7 +124,7 @@ void ScnVm::BlendRows(int dst, int source, int source2, int a, int b, int width,
                     rowB = bufferB.data();
                 }
                 else
-                    rowB = Bytes(source2 + y * pitch, rowBytes);
+                    rowB = ReadView(source2 + y * pitch, rowBytes, bufferB);
             }
             BlendRow(rowA, rowB, Bytes(at, rowBytes), rowBytes, at, tableA, tableB, m, k, level);
         }
@@ -189,12 +190,14 @@ void ScnVm::RuleBlend(int dst, int a, int b, int rule, int pixels, int t)
         && (b == 0 || IsContiguous(b, bytes)))
     {
         // in place (a byte is read before it is written)
+        EnsureRows(dst, bytes, 1, bytes);
         constexpr int Chunk = 1 << 16;
         ParallelRows::For((bytes + Chunk - 1) / Chunk, bytes / 4, [&](int first, int last) {
             int from = first * Chunk, count = std::min(last * Chunk, bytes) - from;
-            const uint8_t* pRule = Bytes(rule + from, count);
-            const uint8_t* pA = Bytes(a + from, count);
-            const uint8_t* pB = b != 0 ? Bytes(b + from, count) : nullptr;
+            openshiina::Bytes spareRule, spareA, spareB;
+            const uint8_t* pRule = ReadView(rule + from, count, spareRule);
+            const uint8_t* pA = ReadView(a + from, count, spareA);
+            const uint8_t* pB = b != 0 ? ReadView(b + from, count, spareB) : nullptr;
             uint8_t* pDst = Bytes(dst + from, count);
             part(count, pRule, pA, pB, pDst);
         });

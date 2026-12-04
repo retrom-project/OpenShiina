@@ -41,6 +41,8 @@
 #include <arm_neon.h>
 #elif defined(_M_X64) || defined(__x86_64__)
 #include <emmintrin.h>
+#elif defined(__wasm_simd128__)
+#include <wasm_simd128.h>
 #endif
 
 namespace openshiina::scripting {
@@ -83,6 +85,19 @@ struct F4
 };
 
 F4 operator*(const F4& a, float w) { return {_mm_mul_ps(a.V, _mm_set1_ps(w))}; }
+#elif defined(__wasm_simd128__)
+struct F4
+{
+    v128_t V = wasm_f32x4_const_splat(0.0f);
+
+    F4& operator+=(const F4& o)
+    {
+        V = wasm_f32x4_add(V, o.V);
+        return *this;
+    }
+};
+
+inline F4 operator*(const F4& a, float w) { return {wasm_f32x4_mul(a.V, wasm_f32x4_splat(w))}; }
 #else
 struct F4
 {
@@ -247,6 +262,12 @@ F4 Pixel(const uint8_t* line, int p)
 #elif defined(_M_X64) || defined(__x86_64__)
     __m128i zero = _mm_setzero_si128();
     return {_mm_cvtepi32_ps(_mm_unpacklo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128(int(bytes)), zero), zero))};
+#elif defined(__wasm_simd128__)
+    (void)bytes;
+    v128_t b = wasm_v128_load32_zero(line + p * 4);
+    v128_t w = wasm_u16x8_extend_low_u8x16(b);
+    v128_t d = wasm_u32x4_extend_low_u16x8(w);
+    return {wasm_f32x4_convert_u32x4(d)};
 #else
     F4 r;
     for (int k = 0; k < 4; k++)
@@ -255,7 +276,7 @@ F4 Pixel(const uint8_t* line, int p)
 #endif
 }
 
-#if !defined(_M_X64) && !defined(__x86_64__)
+#if !defined(_M_X64) && !defined(__x86_64__) && !defined(__wasm_simd128__)
 /// f to the nearest integer, ties to even, as cvtps2dq: under 2^22 by adding and taking away
 /// 1.5 * 2^23 (the float's last bit is then the units: the sum rounds as cvtps2dq does, in the
 /// default rounding, which nothing here changes); nearbyint, slow (it heeds the rounding mode),
@@ -292,9 +313,35 @@ void StorePixel(uint8_t* output, int c, const F4& v)
     __m128i words = _mm_packs_epi32(_mm_cvtps_epi32(v.V), _mm_setzero_si128());
     uint32_t bytes = uint32_t(_mm_cvtsi128_si32(_mm_packus_epi16(words, words)));
     std::memcpy(output + c * 4, &bytes, 4);
+#elif defined(__wasm_simd128__)
+    // Exact x86 cvtps2dq (round-to-nearest-even; >= 2^31 or NaN -> 0x80000000 -> 0) + packssdw + packuswb.
+    v128_t ok = wasm_f32x4_lt(v.V, wasm_f32x4_const_splat(2147483648.0f));
+    v128_t rounded = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(v.V));
+    v128_t masked = wasm_v128_and(rounded, ok);
+    v128_t words = wasm_i16x8_narrow_i32x4(masked, masked);
+    v128_t bytes = wasm_u8x16_narrow_i16x8(words, words);
+    wasm_v128_store32_lane(output + c * 4, bytes, 0);
 #else
     for (int k = 0; k < 4; k++)
         output[c * 4 + k] = StoreLane(v.V[k]);
+#endif
+}
+
+inline void StorePixels4Fast(uint8_t* output, int c, const F4& a0, const F4& a1, const F4& a2, const F4& a3)
+{
+#if defined(__wasm_simd128__)
+    v128_t i0 = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(a0.V));
+    v128_t i1 = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(a1.V));
+    v128_t i2 = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(a2.V));
+    v128_t i3 = wasm_i32x4_trunc_sat_f32x4(wasm_f32x4_nearest(a3.V));
+    v128_t w01 = wasm_i16x8_narrow_i32x4(i0, i1);
+    v128_t w23 = wasm_i16x8_narrow_i32x4(i2, i3);
+    wasm_v128_store(output + c * 4, wasm_u8x16_narrow_i16x8(w01, w23));
+#else
+    StorePixel(output, c, a0);
+    StorePixel(output, c + 1, a1);
+    StorePixel(output, c + 2, a2);
+    StorePixel(output, c + 3, a3);
 #endif
 }
 
@@ -324,6 +371,17 @@ void ConvertRow(const uint8_t* line, int count, F4* out)
         out[p + 2].V = _mm_cvtepi32_ps(_mm_unpacklo_epi16(high, zero));
         out[p + 3].V = _mm_cvtepi32_ps(_mm_unpackhi_epi16(high, zero));
     }
+#elif defined(__wasm_simd128__)
+    for (; p + 4 <= count; p += 4)
+    {
+        v128_t b = wasm_v128_load(line + p * 4);
+        v128_t low = wasm_u16x8_extend_low_u8x16(b);
+        v128_t high = wasm_u16x8_extend_high_u8x16(b);
+        out[p].V = wasm_f32x4_convert_u32x4(wasm_u32x4_extend_low_u16x8(low));
+        out[p + 1].V = wasm_f32x4_convert_u32x4(wasm_u32x4_extend_high_u16x8(low));
+        out[p + 2].V = wasm_f32x4_convert_u32x4(wasm_u32x4_extend_low_u16x8(high));
+        out[p + 3].V = wasm_f32x4_convert_u32x4(wasm_u32x4_extend_high_u16x8(high));
+    }
 #endif
     for (; p < count; p++)
         out[p] = Pixel(line, p);
@@ -344,13 +402,19 @@ F4 AddRow(F4 acc, const F4* line, int p, const SseScaleEntry& col, float wy, flo
 struct SseScaleWork
 {
     std::vector<SseScaleEntry> Rows, Columns;
-    std::vector<int> ColX, RowY;
+    std::vector<int> ColX, RowY, SimpleRun;
+#if defined(__wasm_simd128__)
+    std::vector<uint64_t> ColQ15First, ColQ15Last;
+#endif
 };
 
 // Each core's source rows as floats, the source row each place holds, and the destination row's rows
 thread_local std::vector<F4> t_sseLines;
 thread_local std::vector<int> t_sseHeld;
 thread_local std::vector<const F4*> t_sseLine;
+#if defined(__wasm_simd128__)
+thread_local std::vector<uint64_t> t_sseVertQ15;
+#endif
 
 thread_local SseScaleWork t_sseScale;
 
@@ -363,6 +427,13 @@ bool ScnVm::Scale32Sse(int dst, int dstPitch, int dl, int dt, int dr, int db, in
         return true;
     if (int(dw) < 0 || int(dh) < 0 || int(sw) < 0 || int(sh) < 0)
         return false;
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    if (m_scaleSseMemo.Has && m_memory->IsWatchValid(0) && m_memory->IsWatchValid(1)
+        && m_scaleSseMemo.Dst == dst && m_scaleSseMemo.DstPitch == dstPitch && m_scaleSseMemo.Dl == dl && m_scaleSseMemo.Dt == dt
+        && m_scaleSseMemo.Dr == dr && m_scaleSseMemo.Db == db && m_scaleSseMemo.Src == src && m_scaleSseMemo.SrcPitch == srcPitch
+        && m_scaleSseMemo.Sl == sl && m_scaleSseMemo.St == st && m_scaleSseMemo.Sr == sr && m_scaleSseMemo.Sb == sb)
+        return true;
+#endif
     float stepY = SseScaleStep(sh), stepX = SseScaleStep(sw);
     float wholeY = float(int(dh)) * stepY, wholeX = float(int(dw)) * stepX;
     float wholeXY = wholeX * wholeY;
@@ -422,7 +493,49 @@ bool ScnVm::Scale32Sse(int dst, int dstPitch, int dl, int dt, int dr, int db, in
         else if (!GpuCheck)
             return true;
     }
+    // Precompute consecutive simple (0xC0, Count == 0) column runs and weight bounds for branchless SIMD paths.
+    auto& simpleRun = work.SimpleRun;
+    simpleRun.resize(size_t(nc));
+    bool colWeightsSafe = true;
+#if defined(__wasm_simd128__)
+    bool colQ15Safe = wholeX >= 0.0f && wholeX <= 1.001f;
+    auto& colQ15First = work.ColQ15First;
+    auto& colQ15Last = work.ColQ15Last;
+    colQ15First.resize(size_t(nc));
+    colQ15Last.resize(size_t(nc));
+    auto toQ15x4 = [](float w) -> uint64_t {
+        uint16_t q = uint16_t(std::clamp(int(std::lround(w * 32768.0f)), 0, 32767));
+        return uint64_t(q) * 0x0001000100010001ull;
+    };
+#endif
+    for (int c = nc - 1; c >= 0; c--)
+    {
+        const auto& col = cols[size_t(c)];
+#if defined(__wasm_simd128__)
+        if (colQ15Safe)
+        {
+            float sumW = ((col.Flags & 0x80) != 0 ? col.First : 0.0f) + float(col.Count) * wholeX + ((col.Flags & 0x40) != 0 ? col.Last : 0.0f);
+            if (!(col.First >= 0.0f && col.Last >= 0.0f && col.First <= 1.001f && col.Last <= 1.001f && sumW <= 1.01f))
+                colQ15Safe = false;
+            else
+            {
+                colQ15First[size_t(c)] = toQ15x4(col.First);
+                colQ15Last[size_t(c)] = toQ15x4(col.Last);
+            }
+        }
+#endif
+        if (col.Flags == 0xC0 && col.Count == 0)
+        {
+            simpleRun[size_t(c)] = (c + 1 < nc) ? simpleRun[size_t(c) + 1] + 1 : 1;
+            if (!(col.First >= 0.0f && col.First <= 1024.0f && col.Last >= 0.0f && col.Last <= 1024.0f))
+                colWeightsSafe = false;
+        }
+        else
+            simpleRun[size_t(c)] = 0;
+    }
+
     // Rows are independent: they run on several cores (the result does not depend on it)
+    EnsureRows(dstRow, dstPitch, nr, nc * 4);
     ParallelRows::For(nr, int64_t(nr) * nc * 4, [&](int from, int to) {
         // The source rows as floats: up to SharedLines kept from one destination row to the next
         // (they share their boundary rows), each at a place of its own (source row % SharedLines)
@@ -430,12 +543,114 @@ bool ScnVm::Scale32Sse(int dst, int dstPitch, int dl, int dt, int dr, int db, in
         auto& converted = t_sseLines;
         auto& held = t_sseHeld;
         auto& line = t_sseLine;
+        openshiina::Bytes srcSpare;
+#if defined(__wasm_simd128__)
+        openshiina::Bytes srcSpare1;
+        auto& vRow = t_sseVertQ15;
+#endif
         held.assign(SharedLines, -1);
         for (int r = from; r < to; r++)
         {
             const auto& row = rows[size_t(r)];
             uint8_t* output = Bytes(dstRow + r * dstPitch, nc * 4);
             int first = rowY[size_t(r)];
+#if defined(__wasm_simd128__)
+            // Fast separable L1-resident Q15 i16x8 Wasm SIMD128 pass (2 pixels = 8 channels per op)
+            // for 2-row bilinear rows (row.Flags == 0xC0, row.Count == 0): 16 KB L1d scratch row,
+            // single-cycle q15mulr_sat, zero f32 conversions.
+            if (row.Flags == 0xC0 && row.Count == 0 && colQ15Safe && row.First >= 0.0f && row.Last >= 0.0f
+                && row.First <= 1.001f && row.Last <= 1.001f && (row.First + row.Last) <= 1.01f)
+            {
+                if (vRow.size() < size_t(width) + 2)
+                    vRow.resize(size_t(width) + 2);
+                const uint8_t* s0 = ReadView(srcX + first * srcPitch, width * 4, srcSpare);
+                const uint8_t* s1 = ReadView(srcX + (first + 1) * srcPitch, width * 4, srcSpare1);
+                int16_t qW0 = int16_t(std::clamp(int(std::lround(row.First * 32768.0f)), 0, 32767));
+                int16_t qW1 = int16_t(std::clamp(int(std::lround(row.Last * 32768.0f)), 0, 32767));
+                v128_t vW0 = wasm_i16x8_splat(qW0);
+                v128_t vW1 = wasm_i16x8_splat(qW1);
+                uint64_t* vp = vRow.data();
+                int x = 0;
+                for (; x + 4 <= width; x += 4)
+                {
+                    v128_t b0 = wasm_v128_load(s0 + x * 4);
+                    v128_t b1 = wasm_v128_load(s1 + x * 4);
+                    v128_t lo0 = wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(b0), 7);
+                    v128_t lo1 = wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(b1), 7);
+                    v128_t hi0 = wasm_i16x8_shl(wasm_u16x8_extend_high_u8x16(b0), 7);
+                    v128_t hi1 = wasm_i16x8_shl(wasm_u16x8_extend_high_u8x16(b1), 7);
+                    wasm_v128_store(vp + x, wasm_i16x8_add_sat(wasm_i16x8_q15mulr_sat(lo0, vW0), wasm_i16x8_q15mulr_sat(lo1, vW1)));
+                    wasm_v128_store(vp + x + 2, wasm_i16x8_add_sat(wasm_i16x8_q15mulr_sat(hi0, vW0), wasm_i16x8_q15mulr_sat(hi1, vW1)));
+                }
+                for (; x < width; x++)
+                {
+                    v128_t p0 = wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(s0 + x * 4)), 7);
+                    v128_t p1 = wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(s1 + x * 4)), 7);
+                    v128_t sum = wasm_i16x8_add_sat(wasm_i16x8_q15mulr_sat(p0, vW0), wasm_i16x8_q15mulr_sat(p1, vW1));
+                    wasm_v128_store64_lane(vp + x, sum, 0);
+                }
+
+                const SseScaleEntry* colPtr = cols.data();
+                const int* colXPtr = colX.data();
+                const int* runPtr = simpleRun.data();
+                const uint64_t* qF = colQ15First.data();
+                const uint64_t* qL = colQ15Last.data();
+                const v128_t kRound = wasm_i16x8_const_splat(64);
+                const v128_t vWholeQ15 = wasm_i16x8_splat(int16_t(std::clamp(int(std::lround(wholeX * 32768.0f)), 0, 32767)));
+                for (int c = 0; c < nc;)
+                {
+                    int run = runPtr[c];
+                    if (run > 0)
+                    {
+                        int end = c + run;
+                        for (; c + 4 <= end; c += 4)
+                        {
+                            int p0 = colXPtr[c], p1 = colXPtr[c + 1], p2 = colXPtr[c + 2], p3 = colXPtr[c + 3];
+                            v128_t a01 = wasm_i64x2_make(int64_t(vp[p0]), int64_t(vp[p1]));
+                            v128_t b01 = wasm_i64x2_make(int64_t(vp[p0 + 1]), int64_t(vp[p1 + 1]));
+                            v128_t wf01 = wasm_v128_load(qF + c);
+                            v128_t wl01 = wasm_v128_load(qL + c);
+                            v128_t h01 = wasm_u16x8_shr(
+                                wasm_i16x8_add_sat(wasm_i16x8_add_sat(wasm_i16x8_q15mulr_sat(a01, wf01), wasm_i16x8_q15mulr_sat(b01, wl01)), kRound), 7);
+
+                            v128_t a23 = wasm_i64x2_make(int64_t(vp[p2]), int64_t(vp[p3]));
+                            v128_t b23 = wasm_i64x2_make(int64_t(vp[p2 + 1]), int64_t(vp[p3 + 1]));
+                            v128_t wf23 = wasm_v128_load(qF + c + 2);
+                            v128_t wl23 = wasm_v128_load(qL + c + 2);
+                            v128_t h23 = wasm_u16x8_shr(
+                                wasm_i16x8_add_sat(wasm_i16x8_add_sat(wasm_i16x8_q15mulr_sat(a23, wf23), wasm_i16x8_q15mulr_sat(b23, wl23)), kRound), 7);
+
+                            wasm_v128_store(output + c * 4, wasm_u8x16_narrow_i16x8(h01, h23));
+                        }
+                        for (; c < end; c++)
+                        {
+                            int p = colXPtr[c];
+                            v128_t a = wasm_v128_load64_zero(vp + p);
+                            v128_t b = wasm_v128_load64_zero(vp + p + 1);
+                            v128_t wf = wasm_v128_load64_zero(qF + c);
+                            v128_t wl = wasm_v128_load64_zero(qL + c);
+                            v128_t h = wasm_u16x8_shr(
+                                wasm_i16x8_add_sat(wasm_i16x8_add_sat(wasm_i16x8_q15mulr_sat(a, wf), wasm_i16x8_q15mulr_sat(b, wl)), kRound), 7);
+                            wasm_v128_store32_lane(output + c * 4, wasm_u8x16_narrow_i16x8(h, h), 0);
+                        }
+                        continue;
+                    }
+                    const auto& col = colPtr[c];
+                    v128_t acc = wasm_i16x8_const_splat(0);
+                    int p = colXPtr[c];
+                    if ((col.Flags & 0x80) != 0)
+                        acc = wasm_i16x8_add_sat(acc, wasm_i16x8_q15mulr_sat(wasm_v128_load64_zero(vp + p++), wasm_v128_load64_zero(qF + c)));
+                    for (uint32_t k = 0; k < col.Count; k++, p++)
+                        acc = wasm_i16x8_add_sat(acc, wasm_i16x8_q15mulr_sat(wasm_v128_load64_zero(vp + p), vWholeQ15));
+                    if ((col.Flags & 0x40) != 0)
+                        acc = wasm_i16x8_add_sat(acc, wasm_i16x8_q15mulr_sat(wasm_v128_load64_zero(vp + p), wasm_v128_load64_zero(qL + c)));
+                    v128_t h = wasm_u16x8_shr(wasm_i16x8_add_sat(acc, kRound), 7);
+                    wasm_v128_store32_lane(output + c * 4, wasm_u8x16_narrow_i16x8(h, h), 0);
+                    c++;
+                }
+                continue;
+            }
+#endif
             // the destination row's source rows as floats
             int lines = ((row.Flags & 0x80) != 0 ? 1 : 0) + int(row.Count) + ((row.Flags & 0x40) != 0 ? 1 : 0);
             bool shared = lines <= SharedLines;
@@ -452,7 +667,7 @@ bool ScnVm::Scale32Sse(int dst, int dstPitch, int dl, int dt, int dr, int db, in
                 F4* at = converted.data() + size_t(place) * size_t(width);
                 if (!shared || held[size_t(place)] != y)
                 {
-                    ConvertRow(Bytes(srcX + y * srcPitch, width * 4), width, at);
+                    ConvertRow(ReadView(srcX + y * srcPitch, width * 4, srcSpare), width, at);
                     if (shared)
                         held[size_t(place)] = y;
                 }
@@ -469,11 +684,64 @@ bool ScnVm::Scale32Sse(int dst, int dstPitch, int dl, int dt, int dr, int db, in
                     // Rows 0xC0 with no whole row: across the two rows, column by column
                     float w0 = row.First, w1 = row.Last;
                     float whole0 = wholeX * w0, whole1 = wholeX * w1;
-                    for (int c = 0; c < nc; c++)
+                    bool fast4 = colWeightsSafe && w0 >= 0.0f && w0 <= 1024.0f && w1 >= 0.0f && w1 <= 1024.0f;
+                    const SseScaleEntry* colPtr = cols.data();
+                    const int* colXPtr = colX.data();
+                    const int* runPtr = simpleRun.data();
+                    for (int c = 0; c < nc;)
                     {
-                        const auto& col = cols[size_t(c)];
+                        int run = runPtr[c];
+                        if (run > 0)
+                        {
+                            int end = c + run;
+                            if (fast4)
+                            {
+                                for (; c + 4 <= end; c += 4)
+                                {
+                                    int p0 = colXPtr[c], p1 = colXPtr[c + 1], p2 = colXPtr[c + 2], p3 = colXPtr[c + 3];
+                                    float f0 = colPtr[c].First, l0 = colPtr[c].Last;
+                                    float f1 = colPtr[c + 1].First, l1 = colPtr[c + 1].Last;
+                                    float f2 = colPtr[c + 2].First, l2 = colPtr[c + 2].Last;
+                                    float f3 = colPtr[c + 3].First, l3 = colPtr[c + 3].Last;
+
+                                    F4 a0 = r0[p0] * (w0 * f0);
+                                    a0 += r1[p0] * (f0 * w1);
+                                    a0 += r0[p0 + 1] * (w0 * l0);
+                                    a0 += r1[p0 + 1] * (l0 * w1);
+
+                                    F4 a1 = r0[p1] * (w0 * f1);
+                                    a1 += r1[p1] * (f1 * w1);
+                                    a1 += r0[p1 + 1] * (w0 * l1);
+                                    a1 += r1[p1 + 1] * (l1 * w1);
+
+                                    F4 a2 = r0[p2] * (w0 * f2);
+                                    a2 += r1[p2] * (f2 * w1);
+                                    a2 += r0[p2 + 1] * (w0 * l2);
+                                    a2 += r1[p2 + 1] * (l2 * w1);
+
+                                    F4 a3 = r0[p3] * (w0 * f3);
+                                    a3 += r1[p3] * (f3 * w1);
+                                    a3 += r0[p3 + 1] * (w0 * l3);
+                                    a3 += r1[p3 + 1] * (l3 * w1);
+
+                                    StorePixels4Fast(output, c, a0, a1, a2, a3);
+                                }
+                            }
+                            for (; c < end; c++)
+                            {
+                                int p = colXPtr[c];
+                                float f = colPtr[c].First, l = colPtr[c].Last;
+                                F4 acc = r0[p] * (w0 * f);
+                                acc += r1[p] * (f * w1);
+                                acc += r0[p + 1] * (w0 * l);
+                                acc += r1[p + 1] * (l * w1);
+                                StorePixel(output, c, acc);
+                            }
+                            continue;
+                        }
+                        const auto& col = colPtr[c];
                         F4 acc;
-                        int p = colX[size_t(c)];
+                        int p = colXPtr[c];
                         if ((col.Flags & 0x80) != 0)
                         {
                             acc += r0[p] * (w0 * col.First);
@@ -491,6 +759,7 @@ bool ScnVm::Scale32Sse(int dst, int dstPitch, int dl, int dt, int dr, int db, in
                             acc += r1[p] * (col.Last * w1);
                         }
                         StorePixel(output, c, acc);
+                        c++;
                     }
                 }
                 else
@@ -500,11 +769,74 @@ bool ScnVm::Scale32Sse(int dst, int dstPitch, int dl, int dt, int dr, int db, in
                     const F4* r2 = line[2];
                     float w0 = row.First, w2 = row.Last;
                     float whole0 = wholeX * w0, whole1 = wholeXY, whole2 = wholeX * w2;
-                    for (int c = 0; c < nc; c++)
+                    bool fast4 = colWeightsSafe && w0 >= 0.0f && w0 <= 1024.0f && wholeY >= 0.0f && wholeY <= 1024.0f && w2 >= 0.0f && w2 <= 1024.0f;
+                    const SseScaleEntry* colPtr = cols.data();
+                    const int* colXPtr = colX.data();
+                    const int* runPtr = simpleRun.data();
+                    for (int c = 0; c < nc;)
                     {
-                        const auto& col = cols[size_t(c)];
+                        int run = runPtr[c];
+                        if (run > 0)
+                        {
+                            int end = c + run;
+                            if (fast4)
+                            {
+                                for (; c + 4 <= end; c += 4)
+                                {
+                                    int p0 = colXPtr[c], p1 = colXPtr[c + 1], p2 = colXPtr[c + 2], p3 = colXPtr[c + 3];
+                                    float f0 = colPtr[c].First, l0 = colPtr[c].Last;
+                                    float f1 = colPtr[c + 1].First, l1 = colPtr[c + 1].Last;
+                                    float f2 = colPtr[c + 2].First, l2 = colPtr[c + 2].Last;
+                                    float f3 = colPtr[c + 3].First, l3 = colPtr[c + 3].Last;
+
+                                    F4 a0 = r0[p0] * (w0 * f0);
+                                    a0 += r1[p0] * (wholeY * f0);
+                                    a0 += r2[p0] * (f0 * w2);
+                                    a0 += r0[p0 + 1] * (wholeY * l0);
+                                    a0 += r1[p0 + 1] * (w0 * l0);
+                                    a0 += r2[p0 + 1] * (l0 * w2);
+
+                                    F4 a1 = r0[p1] * (w0 * f1);
+                                    a1 += r1[p1] * (wholeY * f1);
+                                    a1 += r2[p1] * (f1 * w2);
+                                    a1 += r0[p1 + 1] * (wholeY * l1);
+                                    a1 += r1[p1 + 1] * (w0 * l1);
+                                    a1 += r2[p1 + 1] * (l1 * w2);
+
+                                    F4 a2 = r0[p2] * (w0 * f2);
+                                    a2 += r1[p2] * (wholeY * f2);
+                                    a2 += r2[p2] * (f2 * w2);
+                                    a2 += r0[p2 + 1] * (wholeY * l2);
+                                    a2 += r1[p2 + 1] * (w0 * l2);
+                                    a2 += r2[p2 + 1] * (l2 * w2);
+
+                                    F4 a3 = r0[p3] * (w0 * f3);
+                                    a3 += r1[p3] * (wholeY * f3);
+                                    a3 += r2[p3] * (f3 * w2);
+                                    a3 += r0[p3 + 1] * (wholeY * l3);
+                                    a3 += r1[p3 + 1] * (w0 * l3);
+                                    a3 += r2[p3 + 1] * (l3 * w2);
+
+                                    StorePixels4Fast(output, c, a0, a1, a2, a3);
+                                }
+                            }
+                            for (; c < end; c++)
+                            {
+                                int p = colXPtr[c];
+                                float f = colPtr[c].First, l = colPtr[c].Last;
+                                F4 acc = r0[p] * (w0 * f);
+                                acc += r1[p] * (wholeY * f);
+                                acc += r2[p] * (f * w2);
+                                acc += r0[p + 1] * (wholeY * l);
+                                acc += r1[p + 1] * (w0 * l);
+                                acc += r2[p + 1] * (l * w2);
+                                StorePixel(output, c, acc);
+                            }
+                            continue;
+                        }
+                        const auto& col = colPtr[c];
                         F4 acc;
-                        int p = colX[size_t(c)];
+                        int p = colXPtr[c];
                         if ((col.Flags & 0x80) != 0)
                         {
                             acc += r0[p] * (w0 * col.First);
@@ -525,6 +857,7 @@ bool ScnVm::Scale32Sse(int dst, int dstPitch, int dl, int dt, int dr, int db, in
                             acc += r2[p] * (col.Last * w2);
                         }
                         StorePixel(output, c, acc);
+                        c++;
                     }
                 }
                 continue;
@@ -553,6 +886,18 @@ bool ScnVm::Scale32Sse(int dst, int dstPitch, int dl, int dt, int dr, int db, in
         }
     });
     GpuDone(Routine);
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    {
+        uint64_t sStart = uint32_t(srcX), sEnd = sStart + uint64_t(std::max(0, height - 1)) * uint64_t(srcPitch) + uint64_t(width) * 4u;
+        uint64_t dStart = uint32_t(dstRow), dEnd = dStart + uint64_t(std::max(0, nr - 1)) * uint64_t(dstPitch) + uint64_t(nc) * 4u;
+        if (sEnd > sStart && sEnd <= uint64_t(ScnAddressSpace::Size) && dEnd > dStart && dEnd <= uint64_t(ScnAddressSpace::Size))
+        {
+            m_memory->SetWatch(0, sStart, sEnd);
+            m_memory->SetWatch(1, dStart, dEnd);
+            m_scaleSseMemo = {true, dst, dstPitch, dl, dt, dr, db, src, srcPitch, sl, st, sr, sb};
+        }
+    }
+#endif
     return true;
 }
 

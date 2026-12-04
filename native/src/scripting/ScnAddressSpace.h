@@ -46,9 +46,35 @@ public:
     ScnAddressSpace& operator=(const ScnAddressSpace&) = delete;
 
 #ifdef OPENSHIINA_PORTABLE_MEMORY
+    static constexpr int kMaxWatches = 4;
+
+    void SetWatch(int slot, uint64_t start, uint64_t end)
+    {
+        if (slot < 0 || slot >= kMaxWatches || end <= start)
+            return;
+        m_watches[slot] = {start, end, true};
+        m_activeWatchMask |= (1u << slot);
+        RecomputeWatchBounds();
+    }
+
+    void ClearWatch(int slot)
+    {
+        if (slot < 0 || slot >= kMaxWatches)
+            return;
+        m_watches[slot].Valid = false;
+        m_activeWatchMask &= ~(1u << slot);
+        RecomputeWatchBounds();
+    }
+
+    bool IsWatchValid(int slot) const
+    {
+        return slot >= 0 && slot < kMaxWatches && (m_activeWatchMask & (1u << slot)) != 0 && m_watches[slot].Valid;
+    }
+
     /// The memory of script address `address`, for a write access of up to 16 bytes.
     uint8_t* At(uint32_t address)
     {
+        NotifyWrite(address, uint64_t(address) + 16);
         const auto& page = m_pages[address >> kPartBits];
         if (page.Ptr && uint64_t(address) + 16 <= page.End)
             return page.Ptr + (address & (kPartSize - 1));
@@ -90,15 +116,42 @@ public:
     uint8_t* Block(uint32_t address, int64_t length)
     {
         int64_t need = length > 0 ? length : 1;
+        NotifyWrite(address, uint64_t(address) + uint64_t(need));
         const auto& page = m_pages[address >> kPartBits];
         if (page.Ptr && uint64_t(address) + uint64_t(need) <= page.End)
             return page.Ptr + (address & (kPartSize - 1));
         return EnsureSpan(address, need);
     }
 
+    /// Returns a direct read pointer to [address, address + length) ONLY if already inside one
+    /// committed span (never allocates or merges spans); nullptr otherwise.
+    const uint8_t* TryBlock(uint32_t address, int64_t length) const
+    {
+        int64_t need = length > 0 ? length : 1;
+        const auto& page = m_pages[address >> kPartBits];
+        if (page.Ptr && uint64_t(address) + uint64_t(need) <= page.End)
+            return page.Ptr + (address & (kPartSize - 1));
+        return nullptr;
+    }
+
+    /// Returns a direct mutable pointer to [address, address + length) ONLY if already inside one
+    /// committed span (invalidates overlapping write watches); nullptr otherwise.
+    uint8_t* TryBlockMutable(uint32_t address, int64_t length)
+    {
+        int64_t need = length > 0 ? length : 1;
+        const auto& page = m_pages[address >> kPartBits];
+        if (page.Ptr && uint64_t(address) + uint64_t(need) <= page.End)
+        {
+            NotifyWrite(address, uint64_t(address) + uint64_t(need));
+            return page.Ptr + (address & (kPartSize - 1));
+        }
+        return nullptr;
+    }
+
     std::pair<uint8_t*, int64_t> Parts(uint32_t address, int64_t length)
     {
         int64_t need = length > 0 ? length : 1;
+        NotifyWrite(address, uint64_t(address) + uint64_t(need));
         uint8_t* ptr = EnsureSpan(address, need);
         return {ptr, need};
     }
@@ -174,6 +227,35 @@ private:
         int SpanPages = 0;
     };
 
+    struct WatchRange
+    {
+        uint64_t Start = 0;
+        uint64_t End = 0;
+        bool Valid = false;
+    };
+
+    void NotifyWrite(uint64_t start, uint64_t end)
+    {
+        if (m_activeWatchMask == 0 || end <= m_watchMinStart || start >= m_watchMaxEnd)
+            return;
+        NotifyWriteSlow(start, end);
+    }
+    void NotifyWriteWrapped(uint32_t address, int64_t length)
+    {
+        if (m_activeWatchMask == 0 || length <= 0)
+            return;
+        uint64_t end = uint64_t(address) + uint64_t(length);
+        if (end <= uint64_t(Size))
+        {
+            NotifyWrite(address, end);
+            return;
+        }
+        NotifyWrite(address, uint64_t(Size));
+        NotifyWrite(0, end - uint64_t(Size));
+    }
+    void NotifyWriteSlow(uint64_t start, uint64_t end);
+    void RecomputeWatchBounds();
+
     uint8_t* EnsureSpan(uint32_t address, int64_t length);
     const uint8_t* ReadAtSlow(uint32_t address) const;
     void ReclaimRetiredSlow();
@@ -183,6 +265,10 @@ private:
     std::atomic<bool> m_hasRetired{false};
     std::vector<uint8_t*> m_retiredSpans;
     std::mutex m_commitLock;
+    WatchRange m_watches[kMaxWatches] = {};
+    uint32_t m_activeWatchMask = 0;
+    uint64_t m_watchMinStart = UINT64_MAX;
+    uint64_t m_watchMaxEnd = 0;
 #else
     void CommitParts(uint32_t address, int64_t length);
     void CommitPart(int part);

@@ -8,6 +8,10 @@
 #include <cstring>
 #include <string_view>
 
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
+
 namespace openshiina::scripting {
 
 namespace Simd {
@@ -527,6 +531,74 @@ static void MaskByte0Run(Simd::Level level, uint8_t* row, const uint8_t* mask, i
     MaskByte0Plain(row + done, mask + done, bytes - done);
 }
 
+#if defined(__wasm_simd128__)
+int AlphaPixelsWasmSimd(int n, const uint8_t* in, uint8_t* out, const uint8_t* table)
+{
+    const v128_t kMaskA = wasm_i32x4_const_splat(0xFF);
+    const v128_t k256 = wasm_i16x8_const_splat(256);
+    const v128_t kFF8 = wasm_i8x16_const_splat(int8_t(0xFF));
+    const bool zeroClear = !table || table[0] == 0;
+    const uint8_t tblFF = table ? table[255] : 255;
+    const v128_t kWaFF = wasm_i16x8_splat(uint16_t(tblFF));
+    const v128_t kInvWaFF = wasm_i16x8_splat(uint16_t(256 - tblFF));
+    int i = 0;
+    for (; i + 6 <= n; i += 4, in += 16, out += 12)
+    {
+        v128_t v = wasm_v128_load(in);
+        v128_t a32 = wasm_v128_and(v, kMaskA);
+        if (zeroClear && !wasm_v128_any_true(a32))
+            continue;
+        v128_t colours = wasm_i8x16_shuffle(v, v, 1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 0, 0, 0, 0);
+        if (wasm_i32x4_all_true(wasm_i32x4_eq(a32, kMaskA)))
+        {
+            if (tblFF == 0xFF)
+            {
+                wasm_v128_store64_lane(out, colours, 0);
+                wasm_v128_store32_lane(out + 8, colours, 2);
+                continue;
+            }
+            if (tblFF == 0)
+                continue;
+            v128_t picture = wasm_v128_load(out);
+            v128_t lo = wasm_u16x8_shr(
+                wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(colours), kWaFF),
+                               wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(picture), kInvWaFF)), 8);
+            v128_t hi = wasm_u16x8_shr(
+                wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(colours), kWaFF),
+                               wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(picture), kInvWaFF)), 8);
+            v128_t mixed = wasm_u8x16_narrow_i16x8(lo, hi);
+            wasm_v128_store64_lane(out, mixed, 0);
+            wasm_v128_store32_lane(out + 8, mixed, 2);
+            continue;
+        }
+        v128_t lanes = a32;
+        if (table)
+        {
+            uint32_t t0 = table[in[0]], t1 = table[in[4]], t2 = table[in[8]], t3 = table[in[12]];
+            if ((t0 | t1 | t2 | t3) == 0)
+                continue;
+            lanes = wasm_i32x4_make(int32_t(t0), int32_t(t1), int32_t(t2), int32_t(t3));
+        }
+        v128_t a = wasm_i8x16_shuffle(lanes, lanes, 0, 0, 0, 4, 4, 4, 8, 8, 8, 12, 12, 12, 0, 0, 0, 0);
+        v128_t picture = wasm_v128_load(out);
+        v128_t waLo = wasm_u16x8_extend_low_u8x16(a);
+        v128_t waHi = wasm_u16x8_extend_high_u8x16(a);
+        v128_t lo = wasm_u16x8_shr(
+            wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(colours), waLo),
+                           wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(picture), wasm_i16x8_sub(k256, waLo))), 8);
+        v128_t hi = wasm_u16x8_shr(
+            wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(colours), waHi),
+                           wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(picture), wasm_i16x8_sub(k256, waHi))), 8);
+        v128_t mixed = wasm_u8x16_narrow_i16x8(lo, hi);
+        v128_t opaque = wasm_i8x16_eq(a, kFF8);
+        v128_t res = wasm_v128_bitselect(colours, mixed, opaque);
+        wasm_v128_store64_lane(out, res, 0);
+        wasm_v128_store32_lane(out + 8, res, 2);
+    }
+    return i;
+}
+#endif
+
 static void AlphaPixelsRun(Simd::Level level, int n, const uint8_t* in, uint8_t* out, const uint8_t* table)
 {
     int done = 0;
@@ -539,6 +611,9 @@ static void AlphaPixelsRun(Simd::Level level, int n, const uint8_t* in, uint8_t*
         done = AlphaPixelsAvx2(n, in, out, table);
     else if (level == Simd::Level::V16 && ssse3)
         done = AlphaPixelsSsse3(n, in, out, table);
+#elif defined(__wasm_simd128__)
+    if (level != Simd::Level::Plain)
+        done = AlphaPixelsWasmSimd(n, in, out, table);
 #elif defined(OPENSHIINA_VECTORS)
     if (level != Simd::Level::Plain)
         done = AlphaPixelsVectors<16>(n, in, out, table);
@@ -768,14 +843,63 @@ void SubpixelMiddlePlain(SubpixelKind kind, const uint8_t* __restrict p, const u
                          uint16_t w1, uint16_t w2, uint16_t w3)
 {
     auto clamp = [](uint32_t x) { return uint8_t(x > 255 ? 255 : x); };
+    int j = 0;
+#if defined(__wasm_simd128__)
     if (kind == SubpixelKind::Across)
-        for (int j = 0; j < bytes; j++)
+    {
+        v128_t vw0 = wasm_i16x8_splat(w0), vw1 = wasm_i16x8_splat(w1);
+        for (; j + 16 <= bytes; j += 16)
+        {
+            v128_t a = wasm_v128_load(p + j), b = wasm_v128_load(p + j + 4);
+            v128_t lo = wasm_u16x8_shr(wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(a), vw0),
+                                                      wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(b), vw1)), 4);
+            v128_t hi = wasm_u16x8_shr(wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(a), vw0),
+                                                      wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(b), vw1)), 4);
+            wasm_v128_store(out + j, wasm_u8x16_narrow_i16x8(lo, hi));
+        }
+    }
+    else if (kind == SubpixelKind::Vertical)
+    {
+        v128_t vw0 = wasm_i16x8_splat(w0), vw2 = wasm_i16x8_splat(w2);
+        for (; j + 16 <= bytes; j += 16)
+        {
+            v128_t a = wasm_v128_load(p + j), c = wasm_v128_load(q + j);
+            v128_t lo = wasm_u16x8_shr(wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(a), vw0),
+                                                      wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(c), vw2)), 4);
+            v128_t hi = wasm_u16x8_shr(wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(a), vw0),
+                                                      wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(c), vw2)), 4);
+            wasm_v128_store(out + j, wasm_u8x16_narrow_i16x8(lo, hi));
+        }
+    }
+    else
+    {
+        v128_t vw0 = wasm_i16x8_splat(w0), vw1 = wasm_i16x8_splat(w1), vw2 = wasm_i16x8_splat(w2), vw3 = wasm_i16x8_splat(w3);
+        for (; j + 16 <= bytes; j += 16)
+        {
+            v128_t a = wasm_v128_load(p + j), b = wasm_v128_load(p + j + 4);
+            v128_t c = wasm_v128_load(q + j), d = wasm_v128_load(q + j + 4);
+            v128_t lo = wasm_u16x8_shr(
+                wasm_i16x8_add(
+                    wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(a), vw0), wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(b), vw1)),
+                    wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(c), vw2), wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(d), vw3))),
+                8);
+            v128_t hi = wasm_u16x8_shr(
+                wasm_i16x8_add(
+                    wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(a), vw0), wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(b), vw1)),
+                    wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(c), vw2), wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(d), vw3))),
+                8);
+            wasm_v128_store(out + j, wasm_u8x16_narrow_i16x8(lo, hi));
+        }
+    }
+#endif
+    if (kind == SubpixelKind::Across)
+        for (; j < bytes; j++)
             out[j] = clamp(uint16_t(p[j] * w0 + p[j + 4] * w1) >> 4);
     else if (kind == SubpixelKind::Vertical)
-        for (int j = 0; j < bytes; j++)
+        for (; j < bytes; j++)
             out[j] = clamp(uint16_t(p[j] * w0 + q[j] * w2) >> 4);
     else
-        for (int j = 0; j < bytes; j++)
+        for (; j < bytes; j++)
             out[j] = clamp(uint16_t(p[j] * w0 + p[j + 4] * w1 + q[j] * w2 + q[j + 4] * w3) >> 8);
 }
 

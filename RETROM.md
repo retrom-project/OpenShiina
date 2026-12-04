@@ -4,12 +4,12 @@ This fork adapts [kagaminehaku/OpenShiina](https://github.com/kagaminehaku/OpenS
 
 ## Architecture
 
-- **Engine core**: Upstream C++20 `native/` (`openshiina_core` + `openshiina_audio` + `openshiina_engine_static`) compiled to WebAssembly with Emscripten `6.0.9` (`-fwasm-exceptions -sUSE_FREETYPE=1`), embedding `Formats.Json` and `ScnOps/*.tsv` (`miniz`-compressed).
+- **Engine core**: Upstream C++20 `native/` (`openshiina_core` + `openshiina_audio` + `openshiina_engine_static`) compiled to WebAssembly with Emscripten `6.0.9` (`-fwasm-exceptions -msimd128 -sUSE_FREETYPE=1`), embedding `Formats.Json` and `ScnOps/*.tsv` (`miniz`-compressed).
 - **Generic engine & localization compatibility**:
   - Generic PE executable scheme recovery (`.riox` static unpacking, `CryptKey`, `ShiinaImage`, `Region`, `HelperKey`, and `YPK1` `ExtraCrypt` plugins executed on the ported C++20 `X86Cpu` interpreter).
   - Generic `PK02` + Zstandard overlay container support (`native/src/archives/Pk02Archive.cpp`) mounted ahead of `.WAR` archives based solely on the 4-byte `"PK02"` magic signature.
   - Generic multi-encoding text support (`auto`, `cp932`, `gbk`, `big5`, `utf8`) with metadata + statistical auto-detection and FreeType Pan-CJK glyph rendering (`font.ttf`, Noto Sans SC OFL).
-  - Bounded `<= 64 KiB` on-demand range reads over a SharedArrayBuffer + LRU chunk cache (including streaming MPEG-1 video/audio playback without eager full-file loads).
+  - Bounded `<= 256 KiB` on-demand range reads over a SharedArrayBuffer + 32 MiB LRU chunk cache (aligned 1:1 with `retrom-runtime`'s `256 KiB` archive fetch window, including streaming MPEG-1 video/audio playback without eager full-file loads).
   - Isolated in-memory writable save directory (`openshiina-save-files-v1`, strictly deduplicated `slots/` and `global/` namespaces) with self-drawn DOM dialogs mounted inside the player container (zero browser native `alert`/`confirm`/`prompt`).
 
 ## Build & Verification

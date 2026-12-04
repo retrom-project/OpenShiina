@@ -1,11 +1,11 @@
-// Retrom OpenShiina Web Worker running Emscripten WASM core + 64 KiB LRU VFS + SaveStore (GPL-3.0-or-later).
+// Retrom OpenShiina Web Worker running Emscripten WASM core + 256 KiB LRU VFS + SaveStore (GPL-3.0-or-later).
 import createOpenShiinaModule from "../../build/wasm/openshiina_wasm.mjs";
 import {SaveStore} from "./save-store.mjs";
 import {errorMessage} from "./realm.mjs";
 import {ScreenshotTracker} from "./screenshot-tracker.mjs";
 
-const CHUNK_SIZE = 65536;
-const MAX_CACHE_CHUNKS = 128; // 8 MiB bounded LRU cache
+const CHUNK_SIZE = 262144; // 256 KiB aligned with retrom-runtime networkWindowBytes
+const MAX_CACHE_CHUNKS = 128; // 32 MiB bounded LRU cache
 const FRAME_INTERVAL_MS = 1000 / 60;
 const ENGINE_AUDIO_RATE = 44100;
 
@@ -172,6 +172,11 @@ let rectPtr = 0;
 let audioBufPtr = 0;
 let audioBufFrames = 0;
 let imageData = null;
+let directImageData = null;
+let directImageBuffer = null;
+let directImagePtr = 0;
+let directImageSupported = true;
+let sharedReadState = null;
 
 let running = false;
 let paused = false;
@@ -180,8 +185,10 @@ let timerId = null;
 let frames = 0;
 let engineClockMs = 0;
 let lastTickAt = 0;
+let nextFrameTargetAt = 0;
 let lastStatusPushAt = 0;
 let lastReportedStatus = {progress: false, revision: "0", changed: false};
+const syncedSaveVersions = new Map();
 
 // Held input tracking for clean release on blur/pause
 const heldKeys = new Map();
@@ -197,12 +204,17 @@ let pendingSaveScreenshot = null; // { rgba: Uint8Array, width, height } | null
 let gameplayEpochAtLastInput = 0;
 let pendingSaveBatch = null; // { gpAtInput, gpAtWrite, framesLeft, shot } | null
 
-function captureCurrentRgbaCopy() {
+function getLiveRgbaView() {
   if (!wasm || width <= 0 || height <= 0) return null;
   const ptr = wasm._osi_rgba_ptr();
   if (!ptr) return null;
   const byteLen = width * height * 4;
-  return wasm.HEAPU8.slice(ptr, ptr + byteLen);
+  return wasm.HEAPU8.subarray(ptr, ptr + byteLen);
+}
+
+function captureCurrentRgbaCopy() {
+  const view = getLiveRgbaView();
+  return view ? view.slice() : null;
 }
 
 function readEngineSaveThumb() {
@@ -218,7 +230,7 @@ function readEngineSaveThumb() {
 }
 
 function captureCandidateScreenshot(gpEpoch) {
-  const live = captureCurrentRgbaCopy();
+  const live = getLiveRgbaView();
   const engineThumb = readEngineSaveThumb();
   const chosen = screenshotTracker.selectForSavePoint({
     liveRgba: live,
@@ -255,10 +267,12 @@ function pushStatus(type = "status", force = false) {
   });
 }
 
-function scheduleSaveWrite() {
+function scheduleSaveWrite(rawName = "") {
   if (!wasm || !saveStore) return;
   const curGp = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
-  const shot = captureCandidateScreenshot(curGp);
+  // Avoid copying an 8.3 MB 1080p screenshot on every click for known rolling auto/system files.
+  const skipShot = Boolean(rawName && saveStore.isLikelyRollingOrGlobal(rawName));
+  const shot = skipShot ? null : captureCandidateScreenshot(curGp);
   if (!pendingSaveBatch) {
     pendingSaveBatch = {
       gpAtInput: gameplayEpochAtLastInput,
@@ -289,15 +303,23 @@ function flushPendingSaveBatch(forceSyncEvenIfEmpty = false) {
 function syncWasmSavesIntoStore(dialogueAdvancedSinceInput = false, preCapturedShot = null, fromEvent = false) {
   if (!wasm || !saveStore) return;
   const count = wasm._osi_save_count();
+  const hasVersions = typeof wasm._osi_save_version === "function";
   const present = new Set();
   let anySavePoint = false;
   for (let i = 0; i < count; i += 1) {
     const pathPtr = wasm._osi_save_path(i);
-    const size = wasm._osi_save_size(i);
-    const dataPtr = wasm._osi_save_data(i);
     const rel = wasm.UTF8ToString(pathPtr);
     if (!rel) continue;
     present.add(rel);
+    if (hasVersions) {
+      const ver = wasm._osi_save_version(i) >>> 0;
+      if (ver !== 0 && syncedSaveVersions.get(rel) === ver) {
+        continue;
+      }
+      syncedSaveVersions.set(rel, ver);
+    }
+    const size = wasm._osi_save_size(i);
+    const dataPtr = wasm._osi_save_data(i);
     const bytes = size > 0 && dataPtr ? wasm.HEAPU8.subarray(dataPtr, dataPtr + size) : new Uint8Array(0);
     const res = saveStore.write(rel, bytes, {dialogueAdvancedSinceInput});
     if (res.isSavePoint) anySavePoint = true;
@@ -305,6 +327,7 @@ function syncWasmSavesIntoStore(dialogueAdvancedSinceInput = false, preCapturedS
   // Remove any deleted save files no longer present in WASM VFS
   for (const item of saveStore.restoreFiles()) {
     if (!present.has(item.path)) {
+      syncedSaveVersions.delete(item.path);
       saveStore.remove(item.path);
     }
   }
@@ -331,7 +354,10 @@ function resizeCanvasIfNeeded() {
   canvas.width = w;
   canvas.height = h;
   ctx = canvas.getContext("2d", {alpha: false});
-  imageData = ctx ? ctx.createImageData(w, h) : null;
+  imageData = null;
+  directImageData = null;
+  directImageBuffer = null;
+  directImagePtr = 0;
   screenshotTracker.reset(w, h);
   self.postMessage({type: "size", width: w, height: h});
 }
@@ -348,7 +374,7 @@ function presentFrame(forceFull = false) {
   if (r <= l || b <= t) return false;
 
   const ptr = wasm._osi_rgba_ptr();
-  if (!ptr || !imageData) return false;
+  if (!ptr) return false;
   const byteLen = width * height * 4;
   const view = wasm.HEAPU8.subarray(ptr, ptr + byteLen);
 
@@ -357,7 +383,40 @@ function presentFrame(forceFull = false) {
   const thumbEpoch = typeof wasm._osi_save_thumb_epoch === "function" ? wasm._osi_save_thumb_epoch() | 0 : 0;
   screenshotTracker.onFrame(view, width, height, dirtyAreaRatio, gpEpoch, thumbEpoch, Boolean(saveStore?.hasUserInteraction));
 
-  imageData.data.set(view);
+  // Zero-copy ImageData directly backed by Emscripten's non-shared ArrayBuffer (0 bytes copied in JS).
+  if (directImageSupported) {
+    if (!directImageData || directImageBuffer !== wasm.HEAPU8.buffer || directImagePtr !== ptr) {
+      try {
+        directImageData = new ImageData(new Uint8ClampedArray(wasm.HEAPU8.buffer, ptr, byteLen), width, height);
+        directImageBuffer = wasm.HEAPU8.buffer;
+        directImagePtr = ptr;
+      } catch {
+        directImageSupported = false;
+        directImageData = null;
+      }
+    }
+    if (directImageData) {
+      ctx.putImageData(directImageData, 0, 0, l, t, r - l, b - t);
+      return true;
+    }
+  }
+
+  // Fallback for environments disallowing ImageData over Wasm memory: copy dirty rows only.
+  if (!imageData || imageData.width !== width || imageData.height !== height) {
+    imageData = ctx.createImageData(width, height);
+  }
+  const stride = width * 4;
+  if (l === 0 && r === width) {
+    const start = t * stride;
+    const end = b * stride;
+    imageData.data.set(view.subarray(start, end), start);
+  } else {
+    const rowBytes = (r - l) * 4;
+    for (let y = t; y < b; y += 1) {
+      const off = y * stride + l * 4;
+      imageData.data.set(view.subarray(off, off + rowBytes), off);
+    }
+  }
   ctx.putImageData(imageData, 0, 0, l, t, r - l, b - t);
   return true;
 }
@@ -432,7 +491,7 @@ function handleInput(input) {
       flushPendingSaveBatch();
       saveStore?.markUserInteraction();
       gameplayEpochAtLastInput = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
-      screenshotTracker.onUserInput(input.button === 2);
+      screenshotTracker.onUserInput(input.button === 2, getLiveRgbaView());
     }
     if (input.button === 0) {
       heldButtons = input.pressed ? heldButtons | 1 : heldButtons & ~1;
@@ -450,7 +509,7 @@ function handleInput(input) {
     flushPendingSaveBatch();
     saveStore?.markUserInteraction();
     gameplayEpochAtLastInput = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
-    screenshotTracker.onUserInput(false);
+    screenshotTracker.onUserInput(false, getLiveRgbaView());
     const delta = input.deltaY < 0 ? 120 : -120;
     const wp = ((delta << 16) | (heldButtons & 0xffff)) | 0;
     wasm._osi_message(WM_MOUSEWHEEL, wp, makePointLParam(cursorX, cursorY));
@@ -464,7 +523,7 @@ function handleInput(input) {
       flushPendingSaveBatch();
       saveStore?.markUserInteraction();
       gameplayEpochAtLastInput = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
-      screenshotTracker.onUserInput(vk === 0x1b);
+      screenshotTracker.onUserInput(vk === 0x1b, getLiveRgbaView());
       heldKeys.set(vk, scan);
     } else {
       heldKeys.delete(vk);
@@ -476,8 +535,12 @@ function handleInput(input) {
 
 function scheduleNextTick() {
   if (!running || paused || ended) return;
-  const elapsed = performance.now() - lastTickAt;
-  const delay = Math.max(0, Math.round(FRAME_INTERVAL_MS - elapsed));
+  const now = performance.now();
+  nextFrameTargetAt += FRAME_INTERVAL_MS;
+  if (now - nextFrameTargetAt > FRAME_INTERVAL_MS * 2) {
+    nextFrameTargetAt = now;
+  }
+  const delay = Math.max(0, Math.floor(nextFrameTargetAt - now));
   timerId = setTimeout(tick, delay);
 }
 
@@ -500,6 +563,7 @@ function tick() {
       return;
     }
     frames += 1;
+    if (sharedReadState) Atomics.store(sharedReadState, 2, frames);
     presentFrame(false);
     if (pendingSaveBatch) {
       pendingSaveBatch.framesLeft -= 1;
@@ -543,9 +607,11 @@ async function encodePngOrRgba(rgba, w, h) {
 
 async function startEngine(msg) {
   const readState = new Int32Array(msg.readShared, 0, 4);
+  sharedReadState = readState;
   const readData = new Uint8Array(msg.readShared, 16);
   dialogState = new Int32Array(msg.dialogShared, 0, 4);
   dialogText = new Uint8Array(msg.dialogShared, 16);
+  syncedSaveVersions.clear();
 
   canvas = msg.canvas;
   audioSampleRate = msg.sampleRate || ENGINE_AUDIO_RATE;
@@ -584,8 +650,8 @@ async function startEngine(msg) {
       const len = Atomics.load(dialogState, 2);
       return textDecoder.decode(dialogText.slice(0, len));
     },
-    onSaveEvent: () => {
-      scheduleSaveWrite();
+    onSaveEvent: name => {
+      scheduleSaveWrite(name);
     },
   };
 
@@ -611,6 +677,13 @@ async function startEngine(msg) {
     wasm._osi_vfs_set_save_file(pPtr, dPtr, item.bytes.length);
     if (dPtr) wasm._free(dPtr);
     wasm._free(pPtr);
+  }
+  if (typeof wasm._osi_save_version === "function") {
+    const initSaveCount = wasm._osi_save_count();
+    for (let i = 0; i < initSaveCount; i += 1) {
+      const rel = wasm.UTF8ToString(wasm._osi_save_path(i));
+      if (rel) syncedSaveVersions.set(rel, wasm._osi_save_version(i) >>> 0);
+    }
   }
 
   // Load bundled NotoSansSC OFL font into FreeType WebFonts
@@ -642,12 +715,14 @@ async function startEngine(msg) {
   // Run one initial frame so canvas dimensions and first frame are ready immediately
   engineClockMs = 16;
   lastTickAt = performance.now();
+  nextFrameTargetAt = lastTickAt;
   const firstRc = wasm._osi_frame(engineClockMs);
   if (firstRc < 0) {
     const errPtr = wasm._osi_last_error();
     throw new Error(errPtr ? wasm.UTF8ToString(errPtr) : "OPENSHIINA_FIRST_FRAME_FAILED");
   }
   frames = 1;
+  if (sharedReadState) Atomics.store(sharedReadState, 2, frames);
   presentFrame(true);
 
   running = firstRc !== 0;
@@ -690,13 +765,14 @@ self.onmessage = async event => {
     if (msg.type === "resume") {
       paused = false;
       lastTickAt = performance.now();
+      nextFrameTargetAt = lastTickAt;
       wasm?._osi_message(WM_ACTIVATEAPP, 1, 0);
       if (running && !ended && timerId === null) scheduleNextTick();
       self.postMessage({type: "result", id: msg.id, value: true});
       return;
     }
     if (msg.type === "screenshot") {
-      const rgba = captureCurrentRgbaCopy() || screenshotTracker.lastRenderedRgba;
+      const rgba = captureCurrentRgbaCopy() || screenshotTracker.gameplayAnchorRgba;
       if (!rgba || width <= 0 || height <= 0) {
         throw new Error("OPENSHIINA_SCREENSHOT_UNAVAILABLE");
       }
@@ -716,7 +792,7 @@ self.onmessage = async event => {
       if (needsShot) {
         const chosen =
           pendingSaveScreenshot ||
-          (screenshotTracker.lastRenderedRgba ? {rgba: screenshotTracker.lastRenderedRgba, width, height} : null);
+          (screenshotTracker.gameplayAnchorRgba ? {rgba: screenshotTracker.gameplayAnchorRgba, width, height} : null);
         pendingSaveScreenshot = null;
         if (chosen && chosen.rgba && chosen.width > 0 && chosen.height > 0) {
           const encoded = await encodePngOrRgba(chosen.rgba, chosen.width, chosen.height);

@@ -119,6 +119,7 @@ void ScnVm::DrawSprite32(int entry, int pixels, int targetWidth, int targetHeigh
     }
     if (rows <= 0 || visible <= 0)
         return;
+    EnsureRows(dst, pitch, rows, visible * 4);
     // A frame of another picture: its rows go into rows of their own, shared out between the cores
     // when there are enough of them (a picture drawn over itself keeps to this thread)
     if (picture != targetPicture && ParallelRows::Parts(rows, int64_t(rows) * visible) > 1)

@@ -8,9 +8,12 @@
 #pragma once
 
 #include <cstdint>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "io/ArcView.h"
@@ -48,7 +51,13 @@ public:
     std::vector<Pk02Entry> Entries;
 
 private:
+    static constexpr size_t kMaxCacheBytes = 16u * 1024u * 1024u;
+    static constexpr size_t kMaxCachedEntryBytes = 4u * 1024u * 1024u;
+
     std::mutex m_lock;
+    std::list<std::pair<int64_t, Bytes>> m_cacheLru;
+    std::unordered_map<int64_t, std::list<std::pair<int64_t, Bytes>>::iterator> m_cacheIndex;
+    size_t m_cacheBytes = 0;
 };
 
 } // namespace openshiina::archives

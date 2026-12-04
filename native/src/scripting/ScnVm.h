@@ -173,6 +173,8 @@ public:
 
     /// The bytes [address, address + length) in place; they must not run past the top of the 4 GB.
     uint8_t* Bytes(int address, int length);
+    /// Pre-ensures the bounding span of a 2D row destination once before row loops (no-op on 64-bit mmap).
+    void EnsureRows(int start, int stride, int rows, int rowBytes);
     /// The memory the scripts' parts of the 4 GB have been given, in bytes.
     int64_t ScriptMemoryBytes() const { return m_memory->CommittedBytes(); }
     /// [address, address + length) does not run past the top of the 4 GB.
@@ -653,6 +655,21 @@ private:
     int LowerFreeRange(int address) const;
 
     std::unique_ptr<ScnAddressSpace> m_memory;
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    struct ScaleSseMemo
+    {
+        bool Has = false;
+        int Dst = 0, DstPitch = 0, Dl = 0, Dt = 0, Dr = 0, Db = 0;
+        int Src = 0, SrcPitch = 0, Sl = 0, St = 0, Sr = 0, Sb = 0;
+    } m_scaleSseMemo;
+    struct SubpixelMemo
+    {
+        bool Has = false;
+        int Dst = 0, DstPitch = 0, Dtx = 0, Dty = 0, W = 0, H = 0;
+        int Src = 0, SrcPitch = 0, Stx = 0, Sty = 0;
+        bool V250 = false, AverageEdge = false, BottomTwo = false;
+    } m_subpixelMemo;
+#endif
     int m_heapTop = HeapRegion, m_codeTop = CodeRegion, m_namedTop = NamedRegion;
     int m_highTop = int(HighHeapRegion);
     const ScnOpcodes& m_opcodes;

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {SaveStore, bytesToBase64, saveFormat} from "./save-store.mjs";
+import {SaveStore, bytesEqual, bytesToBase64, countDiffBytes, saveFormat} from "./save-store.mjs";
 
 test("empty SaveStore has no progress and rejects export", () => {
   const store = new SaveStore("digest-1", null);
@@ -242,4 +242,18 @@ test("Bug #6 repro: rolling auto/continue buffer written during dialogue advance
   assert.equal(sysAfterRestore.namespace, "global");
   assert.equal(sysAfterRestore.isSavePoint, false);
   assert.equal(restoredSys.status(6000).changed, false);
+  assert.equal(restoredSys.isLikelyRollingOrGlobal("game_save.bin"), true);
+  assert.equal(restoredSys.isLikelyRollingOrGlobal("game_save_103.bin"), true);
+  assert.equal(restoredSys.isLikelyRollingOrGlobal("game_save_001.bin"), false);
+  assert.equal(restoredSys.isLikelyRollingOrGlobal("ayal_sys.bin"), true);
+
+  // Fast word-aligned equality and early-exit diff counter
+  const bufA = new Uint8Array(4099).fill(0x55);
+  const bufB = bufA.slice();
+  assert.equal(bytesEqual(bufA, bufB), true);
+  bufB[4098] = 0x54;
+  assert.equal(bytesEqual(bufA, bufB), false);
+  for (let i = 0; i < 1000; i += 1) bufB[i] = 0xaa;
+  assert.equal(countDiffBytes(bufA, bufB, 512), 512);
+  assert.equal(countDiffBytes(bufA, bufB), 1001);
 });

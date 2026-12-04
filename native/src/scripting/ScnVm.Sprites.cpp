@@ -23,6 +23,8 @@
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
+#elif defined(__wasm_simd128__)
+#include <wasm_simd128.h>
 #endif
 
 namespace openshiina::scripting {
@@ -679,9 +681,12 @@ void ScnVm::DrawSprite(int entry, int flags, const void* targetPointer)
         else
             DrawRowPlain(pointer, at, skip, visible, mode);
     };
+    if (rows <= 0 || visible <= 0)
+        return;
+    EnsureRows(dst, target.Pitch, rows, visible * 3);
     // Each row of a frame goes into its own destination row, so a large frame's rows are shared
     // out between the cores (the sprites themselves stay in order)
-    if (visible > 0 && target.Pitch >= visible * 3 && ParallelRows::Parts(rows, int64_t(rows) * visible) > 1)
+    if (target.Pitch >= visible * 3 && ParallelRows::Parts(rows, int64_t(rows) * visible) > 1)
     {
         std::vector<int> pointers(static_cast<size_t>(rows));
         for (int i = 0; i < rows; i++)
@@ -731,8 +736,14 @@ const uint8_t* ScnVm::ReadRow(int p, int dst, int bytes, int pixels)
         }
         n = at - p + 16;
     }
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    if ((int64_t(p) + n <= dst || int64_t(dst) + bytes <= p) && IsContiguous(p, n))
+        if (const uint8_t* direct = m_memory->TryBlock(uint32_t(p), n))
+            return direct;
+#else
     if ((int64_t(p) + n <= dst || int64_t(dst) + bytes <= p) && IsContiguous(p, n))
         return Bytes(p, n);
+#endif
     // the thread's own copy: a frame's rows may be drawn on several cores
     thread_local openshiina::Bytes rowSource;
     if (rowSource.size() < size_t(n))
@@ -872,6 +883,23 @@ void ScnVm::DrawRunAlpha(int method, int n, const uint8_t* src, int s, uint8_t* 
                 left -= 4;
             }
         }
+#if defined(__wasm_simd128__)
+        if (a >= 0 && a <= 256 && left >= 16)
+        {
+            v128_t va = wasm_i16x8_splat(uint16_t(a));
+            v128_t vb = wasm_i16x8_splat(uint16_t(b));
+            for (; left >= 16; at += 16, left -= 16)
+            {
+                v128_t sv = wasm_v128_load(src + s + at);
+                v128_t dv = wasm_v128_load(row + d + at);
+                v128_t lo = wasm_u16x8_shr(
+                    wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(sv), va), wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(dv), vb)), 8);
+                v128_t hi = wasm_u16x8_shr(
+                    wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(sv), va), wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(dv), vb)), 8);
+                wasm_v128_store(row + d + at, wasm_u8x16_narrow_i16x8(lo, hi));
+            }
+        }
+#endif
         for (; left >= 8; at += 8, left -= 8)
             for (int q = 0; q < 8; q++)
                 row[d + at + q] = block(at + q);
@@ -906,7 +934,42 @@ void ScnVm::DrawRunAlpha(int method, int n, const uint8_t* src, int s, uint8_t* 
         int abs = address;
         for (; (abs & 7) != 0; left--, d += 3, abs += 3)
             tablePixel(d);
-        for (int groups = left >> 3; groups > 0; groups--, d += 24, abs += 24)
+        int groups = left >> 3;
+#if defined(__wasm_simd128__)
+        if (b >= 0 && b <= 256 && groups >= 2)
+        {
+            uint8_t c48[48];
+            for (int q = 0; q < 48; q += 3)
+            {
+                c48[q] = c0;
+                c48[q + 1] = c1;
+                c48[q + 2] = c2;
+            }
+            v128_t kc0 = wasm_v128_load(c48);
+            v128_t kc1 = wasm_v128_load(c48 + 16);
+            v128_t kc2 = wasm_v128_load(c48 + 32);
+            v128_t vb = wasm_i16x8_splat(uint16_t(b));
+            for (; groups >= 2; groups -= 2, d += 48, abs += 48)
+            {
+                v128_t dv0 = wasm_v128_load(row + d);
+                v128_t r0 = wasm_i8x16_add(wasm_u8x16_narrow_i16x8(wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(dv0), vb), 8),
+                                                                   wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(dv0), vb), 8)),
+                                           kc0);
+                wasm_v128_store(row + d, r0);
+                v128_t dv1 = wasm_v128_load(row + d + 16);
+                v128_t r1 = wasm_i8x16_add(wasm_u8x16_narrow_i16x8(wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(dv1), vb), 8),
+                                                                   wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(dv1), vb), 8)),
+                                           kc1);
+                wasm_v128_store(row + d + 16, r1);
+                v128_t dv2 = wasm_v128_load(row + d + 32);
+                v128_t r2 = wasm_i8x16_add(wasm_u8x16_narrow_i16x8(wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(dv2), vb), 8),
+                                                                   wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(dv2), vb), 8)),
+                                           kc2);
+                wasm_v128_store(row + d + 32, r2);
+            }
+        }
+#endif
+        for (; groups > 0; groups--, d += 24, abs += 24)
             for (int q = 0; q < 24; q++)
             {
                 uint8_t c = q % 3 == 0 ? c0 : q % 3 == 1 ? c1 : c2;
@@ -1026,7 +1089,22 @@ void ScnVm::DrawRunAdd(int method, int n, const uint8_t* src, int s, uint8_t* ro
             for (; ((address + k) & 7) != 0; k++)
                 row[d + k] = AddSaturated(row[d + k], t1[src[s + k]]);
             int a = blend.AlphaValue;
-            for (int end = k + ((bytes - k) & ~7); k < end; k++)
+            int end = k + ((bytes - k) & ~7);
+#if defined(__wasm_simd128__)
+            if (a >= 0 && a <= 256 && k + 16 <= end)
+            {
+                v128_t va = wasm_i16x8_splat(uint16_t(a));
+                for (; k + 16 <= end; k += 16)
+                {
+                    v128_t sv = wasm_v128_load(src + s + k);
+                    v128_t dv = wasm_v128_load(row + d + k);
+                    v128_t lo = wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(sv), va), 8);
+                    v128_t hi = wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(sv), va), 8);
+                    wasm_v128_store(row + d + k, wasm_u8x16_add_sat(dv, wasm_u8x16_narrow_i16x8(lo, hi)));
+                }
+            }
+#endif
+            for (; k < end; k++)
                 row[d + k] = AddSaturated(row[d + k], (src[s + k] * a & 0xFFFF) >> 8);
         }
         for (; k < bytes; k++)
@@ -1735,8 +1813,13 @@ void ScnVm::RegisterSprites()
         int srcPitch = vm.SurfaceField(srcSurface, 10), dstPitch = vm.SurfaceField(dstSurface, 10);
         int src = vm.SurfaceField(srcSurface, 2) + sy * srcPitch + sx * bytes;
         int dst = vm.SurfaceField(dstSurface, 2) + t * dstPitch + l * (vm.SurfaceField(dstSurface, 9) >> 3);
-        for (; rows > 0; rows--, src += srcPitch, dst += dstPitch)
-            vm.CopyMemory(dst, src, bytes * width);
+        int rowBytes = bytes * width;
+        vm.EnsureRows(dst, dstPitch, rows, rowBytes);
+        if (rowBytes == srcPitch && srcPitch == dstPitch && srcPitch > 0)
+            vm.CopyMemory(dst, src, rows * srcPitch);
+        else
+            for (; rows > 0; rows--, src += srcPitch, dst += dstPitch)
+                vm.CopyMemory(dst, src, rowBytes);
         if (dstSurface == vm.DisplaySurface())
         {
             // Not the original's (FUN_00417900 only draws): the window is repainted where the copy went
