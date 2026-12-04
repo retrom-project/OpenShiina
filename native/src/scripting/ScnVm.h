@@ -417,7 +417,7 @@ public:
     /// A file the scripts write: only save files, and only once op_AA82 allowed writes.
     bool WriteScriptFile(const std::string& path, const openshiina::Bytes& data);
     /// The memory the archives' files the scripts read are kept in, decoded.
-    int64_t FileCacheBytes = int64_t(64) << 20;
+    int64_t FileCacheBytes = int64_t(96) << 20;
     /// The background loader (00CE) reads on another thread, as the engine's does, and the files a
     /// scenario names are read ahead (ScnVm.ReadAhead). The player sets it; tests keep the frames
     /// the same from run to run without it (scnrun: SCNRUN_BGLOAD=1).
@@ -661,7 +661,11 @@ private:
         bool Has = false;
         int Dst = 0, DstPitch = 0, Dl = 0, Dt = 0, Dr = 0, Db = 0;
         int Src = 0, SrcPitch = 0, Sl = 0, St = 0, Sr = 0, Sb = 0;
-    } m_scaleSseMemo;
+    };
+    ScaleSseMemo m_scaleSseMemo[2] = {};
+    int m_scaleSseMemoNext = 0;
+    ScaleSseMemo m_enlarge32Memo[3] = {};
+    int m_enlarge32MemoNext = 0;
     struct SubpixelMemo
     {
         bool Has = false;
@@ -954,7 +958,7 @@ private:
     static constexpr const char* ComposeRoutine = "sprites (04C4)";
     RunHeader ReadRun(int p);
     const uint8_t* ReadRow(int p, int dst, int bytes, int pixels);
-    void DrawRowPlain(int p, int dst, int skip, int visible, const SpriteBlend* blend);
+    void DrawRowPlain(int p, int dst, int skip, int visible, const SpriteBlend* blend, uint8_t* preMappedRow = nullptr);
     static void DrawRun(int method, int n, const uint8_t* src, int s, uint8_t* row, int d, int address, const SpriteBlend* blend);
     static void DrawRunAlpha(int method, int n, const uint8_t* src, int s, uint8_t* row, int d, int address, const SpriteBlend& blend);
     static void DrawRunTint(int method, int n, const uint8_t* src, int s, uint8_t* row, int d, int address, const SpriteBlend& blend);

@@ -697,6 +697,23 @@ void ScnVm::DrawSprite(int entry, int flags, const void* targetPointer)
         });
         return;
     }
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    if ((!mode || mode->Mode != SpriteBlend::Silhouette) && target.Pitch > 0)
+    {
+        int64_t totalDst = int64_t(rows - 1) * target.Pitch + int64_t(visible) * 3;
+        uint8_t* dstBase = (totalDst > 0 && totalDst <= (1LL << 30)) ? m_memory->TryBlockMutable(uint32_t(dst), totalDst) : nullptr;
+        const uint8_t* rowTable = m_memory->TryBlock(uint32_t(row), int64_t(rows) * 4);
+        if (dstBase || rowTable)
+        {
+            for (int i = 0; i < rows; i++)
+            {
+                int p = rowTable ? int(LittleEndian::ToUInt32(rowTable + size_t(i) * 4)) : Read32(row + i * 4);
+                DrawRowPlain(p, dst + i * target.Pitch, skip, visible, mode, dstBase ? dstBase + int64_t(i) * target.Pitch : nullptr);
+            }
+            return;
+        }
+    }
+#endif
     for (; rows > 0; rows--, row += 4, dst += target.Pitch)
         drawRow(Read32(row), dst);
 }
@@ -722,6 +739,19 @@ const uint8_t* ScnVm::ReadRow(int p, int dst, int bytes, int pixels)
     // place; copied first when it shares bytes with the destination row (or runs past the top of
     // the 4 GB with the 16 bytes read past its runs). A length of 0 is a row the scripts made
     // themselves without one: its runs are walked over for its pixels
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    if (const uint8_t* hdr = m_memory->TryBlock(uint32_t(p), 2))
+    {
+        int len = LittleEndian::ToUInt16(hdr);
+        if (len != 0)
+        {
+            int n = len + 16;
+            if ((int64_t(p) + n <= dst || int64_t(dst) + bytes <= p) && IsContiguous(p, n))
+                if (const uint8_t* direct = m_memory->TryBlock(uint32_t(p), n))
+                    return direct;
+        }
+    }
+#endif
     int n = Read16(p) + 16;
     if (n == 16)
     {
@@ -752,7 +782,7 @@ const uint8_t* ScnVm::ReadRow(int p, int dst, int bytes, int pixels)
     return rowSource.data();
 }
 
-void ScnVm::DrawRowPlain(int p, int dst, int skip, int visible, const SpriteBlend* blend)
+void ScnVm::DrawRowPlain(int p, int dst, int skip, int visible, const SpriteBlend* blend, uint8_t* preMappedRow)
 {
     // One row (0x4409F6, or 0x440F9C with a blend): skip pixels of runs, then draw up to visible.
     // MMX alignment follows the destination's address
@@ -761,7 +791,7 @@ void ScnVm::DrawRowPlain(int p, int dst, int skip, int visible, const SpriteBlen
     int rowBytes = visible * 3;
     const uint8_t* src = ReadRow(p, dst, rowBytes, skip + visible);
     // drawn straight into script memory
-    uint8_t* row = Bytes(dst, rowBytes);
+    uint8_t* row = preMappedRow ? preMappedRow : Bytes(dst, rowBytes);
     int o = 2, d = 0;
     int remaining = visible;
     // Left clip: whole runs are passed over, a run that crosses the edge is drawn from it
@@ -1163,13 +1193,25 @@ void ScnVm::DrawRunOpaque(int method, int n, const uint8_t* src, int s, uint8_t*
         }
         return;
     case 4:
-        for (int i = 0; i < n; i++, s += 4, d += 3)
+    {
+        int i = 0;
+#if defined(__wasm_simd128__)
+        for (; i + 4 <= n; i += 4, s += 16, d += 12)
+        {
+            v128_t v = wasm_v128_load(src + s);
+            v128_t bgr = wasm_i8x16_shuffle(v, v, 1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 0, 0, 0, 0);
+            wasm_v128_store64_lane(row + d, bgr, 0);
+            wasm_v128_store32_lane(row + d + 8, bgr, 2);
+        }
+#endif
+        for (; i < n; i++, s += 4, d += 3)
         {
             row[d] = src[s + 1];
             row[d + 1] = src[s + 2];
             row[d + 2] = src[s + 3];
         }
         return;
+    }
     default:
         for (int i = 0; i < n; i++, d += 3)
         {

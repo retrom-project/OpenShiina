@@ -25,6 +25,13 @@ foreach(tgt IN ITEMS openshiina_core openshiina_audio openshiina_engine_static m
         target_compile_options(${tgt} PRIVATE ${OPENSHIINA_WASM_FLAGS})
     endif()
 endforeach()
+if(TARGET miniz)
+    target_compile_definitions(miniz PRIVATE
+        MINIZ_USE_UNALIGNED_LOADS_AND_STORES=1
+        MINIZ_LITTLE_ENDIAN=1
+        MINIZ_HAS_64BIT_REGISTERS=1
+    )
+endif()
 
 set(EMBEDDED_DATA_CPP "${CMAKE_CURRENT_BINARY_DIR}/embedded_data.cpp")
 file(GLOB SCNOPS_FILES "${OPENSHIINA_ROOT}/src/OpenShiina.Core/Data/ScnOps/*.tsv")

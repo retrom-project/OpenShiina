@@ -404,6 +404,7 @@ struct SseScaleWork
     std::vector<SseScaleEntry> Rows, Columns;
     std::vector<int> ColX, RowY, SimpleRun;
 #if defined(__wasm_simd128__)
+    std::vector<int> Simple1Run, SingleRun, Box2Run;
     std::vector<uint64_t> ColQ15First, ColQ15Last;
 #endif
 };
@@ -414,6 +415,7 @@ thread_local std::vector<int> t_sseHeld;
 thread_local std::vector<const F4*> t_sseLine;
 #if defined(__wasm_simd128__)
 thread_local std::vector<uint64_t> t_sseVertQ15;
+thread_local std::vector<uint16_t> t_sseVertSumU16;
 #endif
 
 thread_local SseScaleWork t_sseScale;
@@ -428,11 +430,15 @@ bool ScnVm::Scale32Sse(int dst, int dstPitch, int dl, int dt, int dr, int db, in
     if (int(dw) < 0 || int(dh) < 0 || int(sw) < 0 || int(sh) < 0)
         return false;
 #ifdef OPENSHIINA_PORTABLE_MEMORY
-    if (m_scaleSseMemo.Has && m_memory->IsWatchValid(0) && m_memory->IsWatchValid(1)
-        && m_scaleSseMemo.Dst == dst && m_scaleSseMemo.DstPitch == dstPitch && m_scaleSseMemo.Dl == dl && m_scaleSseMemo.Dt == dt
-        && m_scaleSseMemo.Dr == dr && m_scaleSseMemo.Db == db && m_scaleSseMemo.Src == src && m_scaleSseMemo.SrcPitch == srcPitch
-        && m_scaleSseMemo.Sl == sl && m_scaleSseMemo.St == st && m_scaleSseMemo.Sr == sr && m_scaleSseMemo.Sb == sb)
-        return true;
+    static constexpr int kScaleWatchSlots[2][2] = {{0, 1}, {4, 5}};
+    for (int k = 0; k < 2; k++)
+    {
+        const auto& m = m_scaleSseMemo[k];
+        if (m.Has && m_memory->IsWatchValid(kScaleWatchSlots[k][0]) && m_memory->IsWatchValid(kScaleWatchSlots[k][1])
+            && m.Dst == dst && m.DstPitch == dstPitch && m.Dl == dl && m.Dt == dt && m.Dr == dr && m.Db == db
+            && m.Src == src && m.SrcPitch == srcPitch && m.Sl == sl && m.St == st && m.Sr == sr && m.Sb == sb)
+            return true;
+    }
 #endif
     float stepY = SseScaleStep(sh), stepX = SseScaleStep(sw);
     float wholeY = float(int(dh)) * stepY, wholeX = float(int(dw)) * stepX;
@@ -498,7 +504,15 @@ bool ScnVm::Scale32Sse(int dst, int dstPitch, int dl, int dt, int dr, int db, in
     simpleRun.resize(size_t(nc));
     bool colWeightsSafe = true;
 #if defined(__wasm_simd128__)
-    bool colQ15Safe = wholeX >= 0.0f && wholeX <= 1.001f;
+    bool colQ15Safe = true;
+    auto& simple1Run = work.Simple1Run;
+    auto& singleRun = work.SingleRun;
+    auto& box2Run = work.Box2Run;
+    simple1Run.resize(size_t(nc));
+    singleRun.resize(size_t(nc));
+    box2Run.resize(size_t(nc));
+    const bool isHalfX = std::abs(wholeX - 0.5f) < 1e-4f;
+    const bool isHalfY = std::abs(wholeY - 0.5f) < 1e-4f;
     auto& colQ15First = work.ColQ15First;
     auto& colQ15Last = work.ColQ15Last;
     colQ15First.resize(size_t(nc));
@@ -514,15 +528,29 @@ bool ScnVm::Scale32Sse(int dst, int dstPitch, int dl, int dt, int dr, int db, in
 #if defined(__wasm_simd128__)
         if (colQ15Safe)
         {
-            float sumW = ((col.Flags & 0x80) != 0 ? col.First : 0.0f) + float(col.Count) * wholeX + ((col.Flags & 0x40) != 0 ? col.Last : 0.0f);
-            if (!(col.First >= 0.0f && col.Last >= 0.0f && col.First <= 1.001f && col.Last <= 1.001f && sumW <= 1.01f))
+            const bool hf = (col.Flags & 0x80) != 0;
+            const bool hl = (col.Flags & 0x40) != 0;
+            float sumW = (hf ? col.First : 0.0f) + (col.Count != 0 ? float(col.Count) * wholeX : 0.0f) + (hl ? col.Last : 0.0f);
+            bool ok = (!hf || (col.First >= 0.0f && col.First <= 1.001f))
+                && (!hl || (col.Last >= 0.0f && col.Last <= 1.001f))
+                && (col.Count == 0 || (wholeX >= 0.0f && wholeX <= 1.001f))
+                && sumW <= 1.01f;
+            if (!ok)
                 colQ15Safe = false;
             else
             {
-                colQ15First[size_t(c)] = toQ15x4(col.First);
-                colQ15Last[size_t(c)] = toQ15x4(col.Last);
+                colQ15First[size_t(c)] = hf ? toQ15x4(col.First) : 0ull;
+                colQ15Last[size_t(c)] = hl ? toQ15x4(col.Last) : 0ull;
             }
         }
+        simple1Run[size_t(c)] = (col.Flags == 0xC0 && col.Count == 1) ? ((c + 1 < nc) ? simple1Run[size_t(c) + 1] + 1 : 1) : 0;
+        singleRun[size_t(c)] = (col.Flags == 0x80 && col.Count == 0 && col.First >= 0.9999f && col.First <= 1.0001f)
+            ? ((c + 1 < nc) ? singleRun[size_t(c) + 1] + 1 : 1)
+            : 0;
+        if (isHalfX && col.Flags == 0 && col.Count == 2)
+            box2Run[size_t(c)] = (c + 1 < nc && colX[size_t(c) + 1] == colX[size_t(c)] + 2) ? box2Run[size_t(c) + 1] + 1 : 1;
+        else
+            box2Run[size_t(c)] = 0;
 #endif
         if (col.Flags == 0xC0 && col.Count == 0)
         {
@@ -545,8 +573,9 @@ bool ScnVm::Scale32Sse(int dst, int dstPitch, int dl, int dt, int dr, int db, in
         auto& line = t_sseLine;
         openshiina::Bytes srcSpare;
 #if defined(__wasm_simd128__)
-        openshiina::Bytes srcSpare1;
+        openshiina::Bytes srcSpare1, srcSpare2;
         auto& vRow = t_sseVertQ15;
+        auto& vSumU16 = t_sseVertSumU16;
 #endif
         held.assign(SharedLines, -1);
         for (int r = from; r < to; r++)
@@ -555,44 +584,249 @@ bool ScnVm::Scale32Sse(int dst, int dstPitch, int dl, int dt, int dr, int db, in
             uint8_t* output = Bytes(dstRow + r * dstPitch, nc * 4);
             int first = rowY[size_t(r)];
 #if defined(__wasm_simd128__)
-            // Fast separable L1-resident Q15 i16x8 Wasm SIMD128 pass (2 pixels = 8 channels per op)
-            // for 2-row bilinear rows (row.Flags == 0xC0, row.Count == 0): 16 KB L1d scratch row,
-            // single-cycle q15mulr_sat, zero f32 conversions.
-            if (row.Flags == 0xC0 && row.Count == 0 && colQ15Safe && row.First >= 0.0f && row.Last >= 0.0f
-                && row.First <= 1.001f && row.Last <= 1.001f && (row.First + row.Last) <= 1.01f)
+            // Generalized separable L1-resident Q15 i16x8 Wasm SIMD128 pass (2 pixels = 8 channels per op)
+            // handling ALL upscaling, 1:1, and downscaling rows (any row.Flags, row.Count <= 255):
+            // 16 KB L1d scratch row, single-cycle q15mulr_sat, zero f32 conversions.
+            const bool rowHasFirst = (row.Flags & 0x80) != 0;
+            const bool rowHasLast = (row.Flags & 0x40) != 0;
+            // Fused 1-pass Wasm SIMD128 2x2 box downscale (zero temp row buffer, zero multiplies, zero gathers)
+            if (isHalfY && isHalfX && row.Flags == 0 && row.Count == 2 && box2Run[0] == nc)
             {
-                if (vRow.size() < size_t(width) + 2)
-                    vRow.resize(size_t(width) + 2);
                 const uint8_t* s0 = ReadView(srcX + first * srcPitch, width * 4, srcSpare);
                 const uint8_t* s1 = ReadView(srcX + (first + 1) * srcPitch, width * 4, srcSpare1);
-                int16_t qW0 = int16_t(std::clamp(int(std::lround(row.First * 32768.0f)), 0, 32767));
-                int16_t qW1 = int16_t(std::clamp(int(std::lround(row.Last * 32768.0f)), 0, 32767));
-                v128_t vW0 = wasm_i16x8_splat(qW0);
-                v128_t vW1 = wasm_i16x8_splat(qW1);
-                uint64_t* vp = vRow.data();
-                int x = 0;
-                for (; x + 4 <= width; x += 4)
+                const v128_t kTwo = wasm_i16x8_const_splat(2);
+                int p = colX[0] * 4;
+                int c = 0;
+                for (; c + 4 <= nc; c += 4, p += 32)
                 {
-                    v128_t b0 = wasm_v128_load(s0 + x * 4);
-                    v128_t b1 = wasm_v128_load(s1 + x * 4);
-                    v128_t lo0 = wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(b0), 7);
-                    v128_t lo1 = wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(b1), 7);
-                    v128_t hi0 = wasm_i16x8_shl(wasm_u16x8_extend_high_u8x16(b0), 7);
-                    v128_t hi1 = wasm_i16x8_shl(wasm_u16x8_extend_high_u8x16(b1), 7);
-                    wasm_v128_store(vp + x, wasm_i16x8_add_sat(wasm_i16x8_q15mulr_sat(lo0, vW0), wasm_i16x8_q15mulr_sat(lo1, vW1)));
-                    wasm_v128_store(vp + x + 2, wasm_i16x8_add_sat(wasm_i16x8_q15mulr_sat(hi0, vW0), wasm_i16x8_q15mulr_sat(hi1, vW1)));
+                    v128_t a0 = wasm_v128_load(s0 + p);
+                    v128_t b0 = wasm_v128_load(s1 + p);
+                    v128_t v01 = wasm_i16x8_add(wasm_u16x8_extend_low_u8x16(a0), wasm_u16x8_extend_low_u8x16(b0));
+                    v128_t v23 = wasm_i16x8_add(wasm_u16x8_extend_high_u8x16(a0), wasm_u16x8_extend_high_u8x16(b0));
+                    v128_t out01 = wasm_u16x8_shr(
+                        wasm_i16x8_add(wasm_i16x8_add(wasm_i64x2_shuffle(v01, v23, 0, 2), wasm_i64x2_shuffle(v01, v23, 1, 3)), kTwo), 2);
+
+                    v128_t a1 = wasm_v128_load(s0 + p + 16);
+                    v128_t b1 = wasm_v128_load(s1 + p + 16);
+                    v128_t v45 = wasm_i16x8_add(wasm_u16x8_extend_low_u8x16(a1), wasm_u16x8_extend_low_u8x16(b1));
+                    v128_t v67 = wasm_i16x8_add(wasm_u16x8_extend_high_u8x16(a1), wasm_u16x8_extend_high_u8x16(b1));
+                    v128_t out23 = wasm_u16x8_shr(
+                        wasm_i16x8_add(wasm_i16x8_add(wasm_i64x2_shuffle(v45, v67, 0, 2), wasm_i64x2_shuffle(v45, v67, 1, 3)), kTwo), 2);
+
+                    wasm_v128_store(output + c * 4, wasm_u8x16_narrow_i16x8(out01, out23));
                 }
-                for (; x < width; x++)
+                for (; c < nc; c++, p += 8)
                 {
-                    v128_t p0 = wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(s0 + x * 4)), 7);
-                    v128_t p1 = wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(s1 + x * 4)), 7);
-                    v128_t sum = wasm_i16x8_add_sat(wasm_i16x8_q15mulr_sat(p0, vW0), wasm_i16x8_q15mulr_sat(p1, vW1));
-                    wasm_v128_store64_lane(vp + x, sum, 0);
+                    for (int ch = 0; ch < 4; ch++)
+                        output[c * 4 + ch] = uint8_t((uint32_t(s0[p + ch]) + s0[p + 4 + ch] + s1[p + ch] + s1[p + 4 + ch] + 2u) >> 2);
+                }
+                continue;
+            }
+            const float rowSumW = (rowHasFirst ? row.First : 0.0f) + (row.Count != 0 ? float(row.Count) * wholeY : 0.0f)
+                + (rowHasLast ? row.Last : 0.0f);
+            const bool rowQ15Safe = colQ15Safe && row.Count <= 255
+                && (!rowHasFirst || (row.First >= 0.0f && row.First <= 1.001f))
+                && (row.Count == 0 || (wholeY >= 0.0f && wholeY <= 1.001f))
+                && (!rowHasLast || (row.Last >= 0.0f && row.Last <= 1.001f))
+                && rowSumW <= 1.01f;
+            if (rowQ15Safe)
+            {
+                if (vRow.size() < size_t(width) + 4)
+                    vRow.resize(size_t(width) + 4);
+                uint64_t* vp = vRow.data();
+                const int totalSrcRows = (rowHasFirst ? 1 : 0) + int(row.Count) + (rowHasLast ? 1 : 0);
+
+                if (totalSrcRows == 0)
+                {
+                    std::memset(vp, 0, size_t(width) * sizeof(uint64_t));
+                }
+                else if (totalSrcRows == 1)
+                {
+                    const uint8_t* s0 = ReadView(srcX + first * srcPitch, width * 4, srcSpare);
+                    const float w0 = rowHasFirst ? row.First : (rowHasLast ? row.Last : wholeY);
+                    int x = 0;
+                    if (w0 >= 0.9999f && w0 <= 1.0001f)
+                    {
+                        for (; x + 4 <= width; x += 4)
+                        {
+                            v128_t b0 = wasm_v128_load(s0 + x * 4);
+                            wasm_v128_store(vp + x, wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(b0), 7));
+                            wasm_v128_store(vp + x + 2, wasm_i16x8_shl(wasm_u16x8_extend_high_u8x16(b0), 7));
+                        }
+                        for (; x < width; x++)
+                        {
+                            v128_t p0 = wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(s0 + x * 4)), 7);
+                            wasm_v128_store64_lane(vp + x, p0, 0);
+                        }
+                    }
+                    else
+                    {
+                        v128_t vW0 = wasm_i16x8_splat(int16_t(std::clamp(int(std::lround(w0 * 32768.0f)), 0, 32767)));
+                        for (; x + 4 <= width; x += 4)
+                        {
+                            v128_t b0 = wasm_v128_load(s0 + x * 4);
+                            wasm_v128_store(vp + x, wasm_i16x8_q15mulr_sat(wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(b0), 7), vW0));
+                            wasm_v128_store(vp + x + 2, wasm_i16x8_q15mulr_sat(wasm_i16x8_shl(wasm_u16x8_extend_high_u8x16(b0), 7), vW0));
+                        }
+                        for (; x < width; x++)
+                        {
+                            v128_t p0 = wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(s0 + x * 4)), 7);
+                            wasm_v128_store64_lane(vp + x, wasm_i16x8_q15mulr_sat(p0, vW0), 0);
+                        }
+                    }
+                }
+                else if (rowHasFirst && row.Count == 0 && rowHasLast)
+                {
+                    const uint8_t* s0 = ReadView(srcX + first * srcPitch, width * 4, srcSpare);
+                    const uint8_t* s1 = ReadView(srcX + (first + 1) * srcPitch, width * 4, srcSpare1);
+                    v128_t vW0 = wasm_i16x8_splat(int16_t(std::clamp(int(std::lround(row.First * 32768.0f)), 0, 32767)));
+                    v128_t vW1 = wasm_i16x8_splat(int16_t(std::clamp(int(std::lround(row.Last * 32768.0f)), 0, 32767)));
+                    int x = 0;
+                    for (; x + 4 <= width; x += 4)
+                    {
+                        v128_t b0 = wasm_v128_load(s0 + x * 4);
+                        v128_t b1 = wasm_v128_load(s1 + x * 4);
+                        v128_t lo0 = wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(b0), 7);
+                        v128_t lo1 = wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(b1), 7);
+                        v128_t hi0 = wasm_i16x8_shl(wasm_u16x8_extend_high_u8x16(b0), 7);
+                        v128_t hi1 = wasm_i16x8_shl(wasm_u16x8_extend_high_u8x16(b1), 7);
+                        wasm_v128_store(vp + x, wasm_i16x8_add_sat(wasm_i16x8_q15mulr_sat(lo0, vW0), wasm_i16x8_q15mulr_sat(lo1, vW1)));
+                        wasm_v128_store(vp + x + 2, wasm_i16x8_add_sat(wasm_i16x8_q15mulr_sat(hi0, vW0), wasm_i16x8_q15mulr_sat(hi1, vW1)));
+                    }
+                    for (; x < width; x++)
+                    {
+                        v128_t p0 = wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(s0 + x * 4)), 7);
+                        v128_t p1 = wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(s1 + x * 4)), 7);
+                        wasm_v128_store64_lane(vp + x, wasm_i16x8_add_sat(wasm_i16x8_q15mulr_sat(p0, vW0), wasm_i16x8_q15mulr_sat(p1, vW1)), 0);
+                    }
+                }
+                else if (row.Count == 1)
+                {
+                    int ry = first;
+                    const uint8_t* sF = rowHasFirst ? ReadView(srcX + (ry++) * srcPitch, width * 4, srcSpare) : nullptr;
+                    const uint8_t* sM = ReadView(srcX + (ry++) * srcPitch, width * 4, srcSpare1);
+                    const uint8_t* sL = rowHasLast ? ReadView(srcX + ry * srcPitch, width * 4, srcSpare2) : nullptr;
+                    v128_t vWF = wasm_i16x8_splat(int16_t(std::clamp(int(std::lround(row.First * 32768.0f)), 0, 32767)));
+                    v128_t vWM = wasm_i16x8_splat(int16_t(std::clamp(int(std::lround(wholeY * 32768.0f)), 0, 32767)));
+                    v128_t vWL = wasm_i16x8_splat(int16_t(std::clamp(int(std::lround(row.Last * 32768.0f)), 0, 32767)));
+                    int x = 0;
+                    for (; x + 4 <= width; x += 4)
+                    {
+                        v128_t bm = wasm_v128_load(sM + x * 4);
+                        v128_t accLo = wasm_i16x8_q15mulr_sat(wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(bm), 7), vWM);
+                        v128_t accHi = wasm_i16x8_q15mulr_sat(wasm_i16x8_shl(wasm_u16x8_extend_high_u8x16(bm), 7), vWM);
+                        if (sF)
+                        {
+                            v128_t bf = wasm_v128_load(sF + x * 4);
+                            accLo = wasm_i16x8_add_sat(accLo, wasm_i16x8_q15mulr_sat(wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(bf), 7), vWF));
+                            accHi = wasm_i16x8_add_sat(accHi, wasm_i16x8_q15mulr_sat(wasm_i16x8_shl(wasm_u16x8_extend_high_u8x16(bf), 7), vWF));
+                        }
+                        if (sL)
+                        {
+                            v128_t bl = wasm_v128_load(sL + x * 4);
+                            accLo = wasm_i16x8_add_sat(accLo, wasm_i16x8_q15mulr_sat(wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(bl), 7), vWL));
+                            accHi = wasm_i16x8_add_sat(accHi, wasm_i16x8_q15mulr_sat(wasm_i16x8_shl(wasm_u16x8_extend_high_u8x16(bl), 7), vWL));
+                        }
+                        wasm_v128_store(vp + x, accLo);
+                        wasm_v128_store(vp + x + 2, accHi);
+                    }
+                    for (; x < width; x++)
+                    {
+                        v128_t acc = wasm_i16x8_q15mulr_sat(wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(sM + x * 4)), 7), vWM);
+                        if (sF)
+                            acc = wasm_i16x8_add_sat(acc, wasm_i16x8_q15mulr_sat(wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(sF + x * 4)), 7), vWF));
+                        if (sL)
+                            acc = wasm_i16x8_add_sat(acc, wasm_i16x8_q15mulr_sat(wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(sL + x * 4)), 7), vWL));
+                        wasm_v128_store64_lane(vp + x, acc, 0);
+                    }
+                }
+                else
+                {
+                    // General multi-row downscale (row.Count >= 2, <= 255): accumulate whole rows in u16
+                    // (max 255 * 255 = 65025 <= 65535), then multiply once by qWholeY in u32 -> Q7!
+                    const size_t lanes16 = size_t(width) * 4;
+                    if (vSumU16.size() < lanes16 + 16)
+                        vSumU16.resize(lanes16 + 16);
+                    uint16_t* sumPtr = vSumU16.data();
+                    const int wholeStart = first + (rowHasFirst ? 1 : 0);
+                    {
+                        const uint8_t* s0 = ReadView(srcX + wholeStart * srcPitch, width * 4, srcSpare);
+                        int x = 0;
+                        for (; x + 4 <= width; x += 4)
+                        {
+                            v128_t b = wasm_v128_load(s0 + x * 4);
+                            wasm_v128_store(sumPtr + x * 4, wasm_u16x8_extend_low_u8x16(b));
+                            wasm_v128_store(sumPtr + x * 4 + 8, wasm_u16x8_extend_high_u8x16(b));
+                        }
+                        for (; x < width; x++)
+                            for (int k = 0; k < 4; k++)
+                                sumPtr[x * 4 + k] = s0[x * 4 + k];
+                    }
+                    for (uint32_t k = 1; k < row.Count; k++)
+                    {
+                        const uint8_t* sk = ReadView(srcX + (wholeStart + int(k)) * srcPitch, width * 4, srcSpare);
+                        int x = 0;
+                        for (; x + 4 <= width; x += 4)
+                        {
+                            v128_t b = wasm_v128_load(sk + x * 4);
+                            wasm_v128_store(sumPtr + x * 4, wasm_i16x8_add(wasm_v128_load(sumPtr + x * 4), wasm_u16x8_extend_low_u8x16(b)));
+                            wasm_v128_store(sumPtr + x * 4 + 8, wasm_i16x8_add(wasm_v128_load(sumPtr + x * 4 + 8), wasm_u16x8_extend_high_u8x16(b)));
+                        }
+                        for (; x < width; x++)
+                            for (int ch = 0; ch < 4; ch++)
+                                sumPtr[x * 4 + ch] = uint16_t(sumPtr[x * 4 + ch] + sk[x * 4 + ch]);
+                    }
+                    const uint16_t qWholeU16 = uint16_t(std::clamp(int(std::lround(wholeY * 32768.0f)), 0, 32768));
+                    const v128_t vQWholeU16 = wasm_i16x8_splat(int16_t(qWholeU16));
+                    const v128_t kRound8 = wasm_i32x4_const_splat(128);
+                    const uint8_t* sF = rowHasFirst ? ReadView(srcX + first * srcPitch, width * 4, srcSpare) : nullptr;
+                    const uint8_t* sL = rowHasLast ? ReadView(srcX + (wholeStart + int(row.Count)) * srcPitch, width * 4, srcSpare1) : nullptr;
+                    v128_t vWF = wasm_i16x8_splat(int16_t(std::clamp(int(std::lround(row.First * 32768.0f)), 0, 32767)));
+                    v128_t vWL = wasm_i16x8_splat(int16_t(std::clamp(int(std::lround(row.Last * 32768.0f)), 0, 32767)));
+                    int x = 0;
+                    for (; x + 4 <= width; x += 4)
+                    {
+                        v128_t su0 = wasm_v128_load(sumPtr + x * 4);
+                        v128_t su1 = wasm_v128_load(sumPtr + x * 4 + 8);
+                        v128_t p0 = wasm_u32x4_shr(wasm_i32x4_add(wasm_u32x4_extmul_low_u16x8(su0, vQWholeU16), kRound8), 8);
+                        v128_t p1 = wasm_u32x4_shr(wasm_i32x4_add(wasm_u32x4_extmul_high_u16x8(su0, vQWholeU16), kRound8), 8);
+                        v128_t p2 = wasm_u32x4_shr(wasm_i32x4_add(wasm_u32x4_extmul_low_u16x8(su1, vQWholeU16), kRound8), 8);
+                        v128_t p3 = wasm_u32x4_shr(wasm_i32x4_add(wasm_u32x4_extmul_high_u16x8(su1, vQWholeU16), kRound8), 8);
+                        v128_t accLo = wasm_i16x8_narrow_i32x4(p0, p1);
+                        v128_t accHi = wasm_i16x8_narrow_i32x4(p2, p3);
+                        if (sF)
+                        {
+                            v128_t bf = wasm_v128_load(sF + x * 4);
+                            accLo = wasm_i16x8_add_sat(accLo, wasm_i16x8_q15mulr_sat(wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(bf), 7), vWF));
+                            accHi = wasm_i16x8_add_sat(accHi, wasm_i16x8_q15mulr_sat(wasm_i16x8_shl(wasm_u16x8_extend_high_u8x16(bf), 7), vWF));
+                        }
+                        if (sL)
+                        {
+                            v128_t bl = wasm_v128_load(sL + x * 4);
+                            accLo = wasm_i16x8_add_sat(accLo, wasm_i16x8_q15mulr_sat(wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(bl), 7), vWL));
+                            accHi = wasm_i16x8_add_sat(accHi, wasm_i16x8_q15mulr_sat(wasm_i16x8_shl(wasm_u16x8_extend_high_u8x16(bl), 7), vWL));
+                        }
+                        wasm_v128_store(vp + x, accLo);
+                        wasm_v128_store(vp + x + 2, accHi);
+                    }
+                    for (; x < width; x++)
+                    {
+                        v128_t su = wasm_v128_load64_zero(sumPtr + x * 4);
+                        v128_t p = wasm_u32x4_shr(wasm_i32x4_add(wasm_u32x4_extmul_low_u16x8(su, vQWholeU16), kRound8), 8);
+                        v128_t acc = wasm_i16x8_narrow_i32x4(p, p);
+                        if (sF)
+                            acc = wasm_i16x8_add_sat(acc, wasm_i16x8_q15mulr_sat(wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(sF + x * 4)), 7), vWF));
+                        if (sL)
+                            acc = wasm_i16x8_add_sat(acc, wasm_i16x8_q15mulr_sat(wasm_i16x8_shl(wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(sL + x * 4)), 7), vWL));
+                        wasm_v128_store64_lane(vp + x, acc, 0);
+                    }
                 }
 
                 const SseScaleEntry* colPtr = cols.data();
                 const int* colXPtr = colX.data();
                 const int* runPtr = simpleRun.data();
+                const int* run1Ptr = simple1Run.data();
+                const int* sngPtr = singleRun.data();
                 const uint64_t* qF = colQ15First.data();
                 const uint64_t* qL = colQ15Last.data();
                 const v128_t kRound = wasm_i16x8_const_splat(64);
@@ -605,16 +839,30 @@ bool ScnVm::Scale32Sse(int dst, int dstPitch, int dl, int dt, int dr, int db, in
                         int end = c + run;
                         for (; c + 4 <= end; c += 4)
                         {
-                            int p0 = colXPtr[c], p1 = colXPtr[c + 1], p2 = colXPtr[c + 2], p3 = colXPtr[c + 3];
-                            v128_t a01 = wasm_i64x2_make(int64_t(vp[p0]), int64_t(vp[p1]));
-                            v128_t b01 = wasm_i64x2_make(int64_t(vp[p0 + 1]), int64_t(vp[p1 + 1]));
+                            int p0 = colXPtr[c], p3 = colXPtr[c + 3];
+                            v128_t a01, b01, a23, b23;
+                            if (p3 == p0 + 3)
+                            {
+                                // Near-1:1 contiguous fast path (3 vector loads instead of 8 scalar loads + 4 inserts)
+                                a01 = wasm_v128_load(vp + p0);
+                                a23 = wasm_v128_load(vp + p0 + 2);
+                                v128_t v45 = wasm_v128_load(vp + p0 + 4);
+                                b01 = wasm_i64x2_shuffle(a01, a23, 1, 2);
+                                b23 = wasm_i64x2_shuffle(a23, v45, 1, 2);
+                            }
+                            else
+                            {
+                                int p1 = colXPtr[c + 1], p2 = colXPtr[c + 2];
+                                a01 = wasm_i64x2_make(int64_t(vp[p0]), int64_t(vp[p1]));
+                                b01 = wasm_i64x2_make(int64_t(vp[p0 + 1]), int64_t(vp[p1 + 1]));
+                                a23 = wasm_i64x2_make(int64_t(vp[p2]), int64_t(vp[p3]));
+                                b23 = wasm_i64x2_make(int64_t(vp[p2 + 1]), int64_t(vp[p3 + 1]));
+                            }
                             v128_t wf01 = wasm_v128_load(qF + c);
                             v128_t wl01 = wasm_v128_load(qL + c);
                             v128_t h01 = wasm_u16x8_shr(
                                 wasm_i16x8_add_sat(wasm_i16x8_add_sat(wasm_i16x8_q15mulr_sat(a01, wf01), wasm_i16x8_q15mulr_sat(b01, wl01)), kRound), 7);
 
-                            v128_t a23 = wasm_i64x2_make(int64_t(vp[p2]), int64_t(vp[p3]));
-                            v128_t b23 = wasm_i64x2_make(int64_t(vp[p2 + 1]), int64_t(vp[p3 + 1]));
                             v128_t wf23 = wasm_v128_load(qF + c + 2);
                             v128_t wl23 = wasm_v128_load(qL + c + 2);
                             v128_t h23 = wasm_u16x8_shr(
@@ -635,13 +883,79 @@ bool ScnVm::Scale32Sse(int dst, int dstPitch, int dl, int dt, int dr, int db, in
                         }
                         continue;
                     }
+                    int run1 = run1Ptr[c];
+                    if (run1 > 0)
+                    {
+                        int end = c + run1;
+                        for (; c + 4 <= end; c += 4)
+                        {
+                            int p0 = colXPtr[c], p1 = colXPtr[c + 1], p2 = colXPtr[c + 2], p3 = colXPtr[c + 3];
+                            v128_t a01 = wasm_i64x2_make(int64_t(vp[p0]), int64_t(vp[p1]));
+                            v128_t m01 = wasm_i64x2_make(int64_t(vp[p0 + 1]), int64_t(vp[p1 + 1]));
+                            v128_t b01 = wasm_i64x2_make(int64_t(vp[p0 + 2]), int64_t(vp[p1 + 2]));
+                            v128_t s01 = wasm_i16x8_add_sat(
+                                wasm_i16x8_add_sat(wasm_i16x8_q15mulr_sat(a01, wasm_v128_load(qF + c)), wasm_i16x8_q15mulr_sat(m01, vWholeQ15)),
+                                wasm_i16x8_q15mulr_sat(b01, wasm_v128_load(qL + c)));
+                            v128_t h01 = wasm_u16x8_shr(wasm_i16x8_add_sat(s01, kRound), 7);
+
+                            v128_t a23 = wasm_i64x2_make(int64_t(vp[p2]), int64_t(vp[p3]));
+                            v128_t m23 = wasm_i64x2_make(int64_t(vp[p2 + 1]), int64_t(vp[p3 + 1]));
+                            v128_t b23 = wasm_i64x2_make(int64_t(vp[p2 + 2]), int64_t(vp[p3 + 2]));
+                            v128_t s23 = wasm_i16x8_add_sat(
+                                wasm_i16x8_add_sat(wasm_i16x8_q15mulr_sat(a23, wasm_v128_load(qF + c + 2)), wasm_i16x8_q15mulr_sat(m23, vWholeQ15)),
+                                wasm_i16x8_q15mulr_sat(b23, wasm_v128_load(qL + c + 2)));
+                            v128_t h23 = wasm_u16x8_shr(wasm_i16x8_add_sat(s23, kRound), 7);
+
+                            wasm_v128_store(output + c * 4, wasm_u8x16_narrow_i16x8(h01, h23));
+                        }
+                        for (; c < end; c++)
+                        {
+                            int p = colXPtr[c];
+                            v128_t s = wasm_i16x8_add_sat(
+                                wasm_i16x8_add_sat(wasm_i16x8_q15mulr_sat(wasm_v128_load64_zero(vp + p), wasm_v128_load64_zero(qF + c)),
+                                                   wasm_i16x8_q15mulr_sat(wasm_v128_load64_zero(vp + p + 1), vWholeQ15)),
+                                wasm_i16x8_q15mulr_sat(wasm_v128_load64_zero(vp + p + 2), wasm_v128_load64_zero(qL + c)));
+                            v128_t h = wasm_u16x8_shr(wasm_i16x8_add_sat(s, kRound), 7);
+                            wasm_v128_store32_lane(output + c * 4, wasm_u8x16_narrow_i16x8(h, h), 0);
+                        }
+                        continue;
+                    }
+                    int sng = sngPtr[c];
+                    if (sng > 0)
+                    {
+                        int end = c + sng;
+                        for (; c + 4 <= end; c += 4)
+                        {
+                            v128_t a01 = wasm_i64x2_make(int64_t(vp[colXPtr[c]]), int64_t(vp[colXPtr[c + 1]]));
+                            v128_t a23 = wasm_i64x2_make(int64_t(vp[colXPtr[c + 2]]), int64_t(vp[colXPtr[c + 3]]));
+                            v128_t h01 = wasm_u16x8_shr(wasm_i16x8_add_sat(a01, kRound), 7);
+                            v128_t h23 = wasm_u16x8_shr(wasm_i16x8_add_sat(a23, kRound), 7);
+                            wasm_v128_store(output + c * 4, wasm_u8x16_narrow_i16x8(h01, h23));
+                        }
+                        for (; c < end; c++)
+                        {
+                            v128_t h = wasm_u16x8_shr(wasm_i16x8_add_sat(wasm_v128_load64_zero(vp + colXPtr[c]), kRound), 7);
+                            wasm_v128_store32_lane(output + c * 4, wasm_u8x16_narrow_i16x8(h, h), 0);
+                        }
+                        continue;
+                    }
                     const auto& col = colPtr[c];
                     v128_t acc = wasm_i16x8_const_splat(0);
                     int p = colXPtr[c];
                     if ((col.Flags & 0x80) != 0)
                         acc = wasm_i16x8_add_sat(acc, wasm_i16x8_q15mulr_sat(wasm_v128_load64_zero(vp + p++), wasm_v128_load64_zero(qF + c)));
-                    for (uint32_t k = 0; k < col.Count; k++, p++)
-                        acc = wasm_i16x8_add_sat(acc, wasm_i16x8_q15mulr_sat(wasm_v128_load64_zero(vp + p), vWholeQ15));
+                    if (col.Count >= 2)
+                    {
+                        v128_t pairAcc = wasm_i16x8_const_splat(0);
+                        uint32_t k = 0;
+                        for (; k + 2 <= col.Count; k += 2, p += 2)
+                            pairAcc = wasm_i16x8_add_sat(pairAcc, wasm_i16x8_q15mulr_sat(wasm_v128_load(vp + p), vWholeQ15));
+                        acc = wasm_i16x8_add_sat(acc, wasm_i16x8_add_sat(pairAcc, wasm_i64x2_shuffle(pairAcc, pairAcc, 1, 1)));
+                        if (k < col.Count)
+                            acc = wasm_i16x8_add_sat(acc, wasm_i16x8_q15mulr_sat(wasm_v128_load64_zero(vp + p++), vWholeQ15));
+                    }
+                    else if (col.Count == 1)
+                        acc = wasm_i16x8_add_sat(acc, wasm_i16x8_q15mulr_sat(wasm_v128_load64_zero(vp + p++), vWholeQ15));
                     if ((col.Flags & 0x40) != 0)
                         acc = wasm_i16x8_add_sat(acc, wasm_i16x8_q15mulr_sat(wasm_v128_load64_zero(vp + p), wasm_v128_load64_zero(qL + c)));
                     v128_t h = wasm_u16x8_shr(wasm_i16x8_add_sat(acc, kRound), 7);
@@ -892,9 +1206,22 @@ bool ScnVm::Scale32Sse(int dst, int dstPitch, int dl, int dt, int dr, int db, in
         uint64_t dStart = uint32_t(dstRow), dEnd = dStart + uint64_t(std::max(0, nr - 1)) * uint64_t(dstPitch) + uint64_t(nc) * 4u;
         if (sEnd > sStart && sEnd <= uint64_t(ScnAddressSpace::Size) && dEnd > dStart && dEnd <= uint64_t(ScnAddressSpace::Size))
         {
-            m_memory->SetWatch(0, sStart, sEnd);
-            m_memory->SetWatch(1, dStart, dEnd);
-            m_scaleSseMemo = {true, dst, dstPitch, dl, dt, dr, db, src, srcPitch, sl, st, sr, sb};
+            static constexpr int kScaleWatchSlots[2][2] = {{0, 1}, {4, 5}};
+            int slot = -1;
+            for (int k = 0; k < 2; k++)
+                if (m_scaleSseMemo[k].Has && m_scaleSseMemo[k].Dst == dst)
+                {
+                    slot = k;
+                    break;
+                }
+            if (slot < 0)
+            {
+                slot = m_scaleSseMemoNext;
+                m_scaleSseMemoNext = (m_scaleSseMemoNext + 1) & 1;
+            }
+            m_memory->SetWatch(kScaleWatchSlots[slot][0], sStart, sEnd);
+            m_memory->SetWatch(kScaleWatchSlots[slot][1], dStart, dEnd);
+            m_scaleSseMemo[slot] = {true, dst, dstPitch, dl, dt, dr, db, src, srcPitch, sl, st, sr, sb};
         }
     }
 #endif

@@ -257,3 +257,63 @@ test("Bug #6 repro: rolling auto/continue buffer written during dialogue advance
   assert.equal(countDiffBytes(bufA, bufB, 512), 512);
   assert.equal(countDiffBytes(bufA, bufB), 1001);
 });
+
+test("structural per-slot detection keeps unnumbered companion files in global and blocks title-screen saves", () => {
+  const store = new SaveStore("digest-struct", null);
+  store.markUserInteraction();
+
+  // Title screen / pre-gameplay (gameplayEpoch === 0) must never create progress savePoints
+  const titleWrite = store.write("game_save.bin", new Uint8Array(4096).fill(0x12), {
+    dialogueAdvancedSinceInput: false,
+    gameplayEpoch: 0,
+    now: 500,
+  });
+  assert.equal(titleWrite.namespace, "global");
+  assert.equal(titleWrite.isSavePoint, false);
+  assert.equal(store.status(500).progress, false);
+
+  // Rolling auto-save introduces an explicit-numbered slot filename -> marks game structurally per-slot
+  const roll = store.write("game_save_103.bin", new Uint8Array(8192).fill(0x34), {
+    dialogueAdvancedSinceInput: true,
+    gameplayEpoch: 6,
+    now: 1000,
+  });
+  assert.equal(roll.namespace, "global");
+  assert.equal(roll.isSavePoint, false);
+
+  // Opening/closing Save Page without saving rewrites compressed companion index (>= 512 B diff)
+  // even with dialogueAdvancedSinceInput=false -> MUST stay in global/ with 0 savePoints!
+  const menuSys = store.write("game_save.bin", new Uint8Array(4096).fill(0x56), {
+    dialogueAdvancedSinceInput: false,
+    gameplayEpoch: 6,
+    now: 2000,
+  });
+  assert.equal(menuSys.namespace, "global");
+  assert.equal(menuSys.isSavePoint, false);
+  assert.equal(store.status(2000).progress, false);
+  assert.equal(store.isLikelyRollingOrGlobal("game_save.bin"), true);
+
+  // Same-frame companion-before-slot write (e.g. index file written right before slot 000):
+  // notePresentFiles or subsequent explicit slot write guarantees companion stays strictly in global/.
+  const store2 = new SaveStore("digest-order", null);
+  store2.markUserInteraction();
+  store2.notePresentFiles(["game_save.bin", "game_save_000.bin"]);
+  const comp = store2.write("game_save.bin", new Uint8Array(1024).fill(0xaa), {
+    dialogueAdvancedSinceInput: false,
+    gameplayEpoch: 8,
+    now: 1000,
+  });
+  const slot0 = store2.write("game_save_000.bin", new Uint8Array(4096).fill(0xbb), {
+    dialogueAdvancedSinceInput: false,
+    gameplayEpoch: 8,
+    now: 1000,
+  });
+  assert.equal(comp.namespace, "global");
+  assert.equal(comp.isSavePoint, false);
+  assert.equal(slot0.namespace, "slots");
+  assert.equal(slot0.isSavePoint, true);
+  assert.deepEqual(
+    store2.export().snapshot.files.map(f => f.path),
+    ["global/game_save.bin", "slots/game_save_000.bin"],
+  );
+});

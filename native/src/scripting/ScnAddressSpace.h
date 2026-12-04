@@ -46,7 +46,7 @@ public:
     ScnAddressSpace& operator=(const ScnAddressSpace&) = delete;
 
 #ifdef OPENSHIINA_PORTABLE_MEMORY
-    static constexpr int kMaxWatches = 4;
+    static constexpr int kMaxWatches = 12;
 
     void SetWatch(int slot, uint64_t start, uint64_t end)
     {

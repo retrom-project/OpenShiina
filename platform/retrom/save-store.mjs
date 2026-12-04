@@ -141,6 +141,10 @@ export class SaveStore {
     // Explicit-numbered files observed being written automatically as a side effect of dialogue
     // advancement (rolling auto-resume/backlog buffers) stay in "global/" and never spam savePoints.
     this.rollingAutoFiles = new Set();
+    // Structural per-slot vs monolithic detector: once any explicit-numbered slot file is observed
+    // (in slots/, rollingAutoFiles, or VFS), unnumbered companion files (e.g. *_save.bin index/sys)
+    // stay strictly in "global/" and never spuriously promote to "slots/".
+    this.hasExplicitSlotFiles = false;
     this.revision = 0;
     this.acknowledged = 0;
     this.savePoint = 0;
@@ -178,6 +182,9 @@ export class SaveStore {
       }
       const bytes = base64ToBytes(entry.data);
       this.entries.set(relative, {namespace, bytes, encoded: entry.data});
+      if (isExplicitSlotFilename(relative)) {
+        this.hasExplicitSlotFiles = true;
+      }
       if (
         namespace === "global" &&
         (isExplicitSlotFilename(relative) || (!isGlobalOnlyFilename(relative) && bytes.length >= monolithicSubstantialDiffBytes))
@@ -192,13 +199,44 @@ export class SaveStore {
     this.hasUserInteraction = true;
   }
 
+  notePresentFiles(rawPaths) {
+    if (!rawPaths) return;
+    let sawExplicit = false;
+    for (const raw of rawPaths) {
+      if (!raw) continue;
+      try {
+        const rel = normalizeRelativePath(raw);
+        if (isExplicitSlotFilename(rel)) {
+          sawExplicit = true;
+          break;
+        }
+      } catch {
+        // ignore invalid paths
+      }
+    }
+    if (sawExplicit && !this.hasExplicitSlotFiles) {
+      this.hasExplicitSlotFiles = true;
+      this.demoteCompanionFilesToGlobal();
+    }
+  }
+
+  demoteCompanionFilesToGlobal() {
+    for (const [rel, item] of this.entries) {
+      if (item.namespace === "slots" && !isExplicitSlotFilename(rel)) {
+        item.namespace = "global";
+      }
+    }
+  }
+
   isLikelyRollingOrGlobal(rawPath) {
     if (!rawPath) return false;
     try {
       const cleaned = String(rawPath).replace(/\\/g, "/");
       const slash = cleaned.lastIndexOf("/");
       const leaf = normalizeRelativePath(slash >= 0 ? cleaned.slice(slash + 1) : cleaned);
-      return this.rollingAutoFiles.has(leaf) || isGlobalOnlyFilename(leaf);
+      if (this.rollingAutoFiles.has(leaf) || isGlobalOnlyFilename(leaf)) return true;
+      if (this.hasExplicitSlotFiles && !isExplicitSlotFilename(leaf)) return true;
+      return false;
     } catch {
       return false;
     }
@@ -231,8 +269,14 @@ export class SaveStore {
     const now = options.now ?? Date.now();
     const userInteracted = options.userInteracted ?? this.hasUserInteraction;
     const dialogueAdvancedSinceInput = Boolean(options.dialogueAdvancedSinceInput);
+    const inGameplay = options.gameplayEpoch === undefined ? true : Number(options.gameplayEpoch) > 0;
     const view = toUint8ArrayView(bytes);
     const src = view || new Uint8Array(bytes);
+    const explicitSlot = isExplicitSlotFilename(relative);
+    if (explicitSlot && !this.hasExplicitSlotFiles) {
+      this.hasExplicitSlotFiles = true;
+      this.demoteCompanionFilesToGlobal();
+    }
 
     const existing = this.entries.get(relative);
     if (existing && bytesEqual(existing.bytes, src)) {
@@ -250,7 +294,7 @@ export class SaveStore {
         // rollingAutoFiles and keep in global/ so later flushes never spam spurious uploads.
         if (
           this.rollingAutoFiles.has(relative) ||
-          isExplicitSlotFilename(relative) ||
+          explicitSlot ||
           countDiffBytes(existing?.bytes || null, copy, monolithicSubstantialDiffBytes) >= monolithicSubstantialDiffBytes
         ) {
           this.rollingAutoFiles.add(relative);
@@ -259,9 +303,15 @@ export class SaveStore {
       } else if (this.rollingAutoFiles.has(relative)) {
         // Previously identified rolling auto/continue buffer: keep coalesced in global/.
         namespace = "global";
-      } else if (isExplicitSlotFilename(relative)) {
+      } else if (!inGameplay) {
+        // Title screen / pre-gameplay initialization or title OPTION menu: never create progress savePoints.
+        namespace = existing?.namespace === "slots" && explicitSlot ? "slots" : "global";
+      } else if (explicitSlot) {
         namespace = "slots";
         isSavePoint = userInteracted || Boolean(existing);
+      } else if (this.hasExplicitSlotFiles) {
+        // Structural per-slot game: unnumbered companion/index files (e.g. *_save.bin) stay in global/.
+        namespace = "global";
       } else if (!isGlobalOnlyFilename(relative)) {
         // Monolithic or unnamed save container (e.g. *_save.bin / savedata.dat):
         // - Startup empty/zero-filled initialization stays in "global" (no false progress).

@@ -576,7 +576,17 @@ int ScnVm::LowerFreeRange(int address) const
 int ScnVm::AllocateCopy(const uint8_t* data, int length)
 {
     int at = Allocate(length + 1);
-    WriteBytes(at, data, length);
+    if (at != 0 && length > 0)
+    {
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+        if (length >= 4096)
+        {
+            std::memcpy(Bytes(at, length), data, size_t(length));
+            return at;
+        }
+#endif
+        WriteBytes(at, data, length);
+    }
     return at;
 }
 

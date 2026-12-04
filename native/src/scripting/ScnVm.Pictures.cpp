@@ -8,6 +8,9 @@
 
 #include <algorithm>
 #include <chrono>
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
 
 namespace openshiina::scripting {
 
@@ -95,18 +98,46 @@ void ScnVm::PredecodePicture(int picture)
                 switch (method)
                 {
                 case 2:
-                    for (int k = 3; k < count * 3; k++)
-                        WriteByte(data + k, uint8_t(ReadByte(data + k) + ReadByte(data + k - 3)));
-                    p = data + std::max(3, count * 3);
+                {
+                    int n = count * 3;
+                    if (n > 3)
+                    {
+                        uint8_t* ptr = Bytes(data, n);
+                        for (int k = 3; k < n; k++)
+                            ptr[k] = uint8_t(ptr[k] + ptr[k - 3]);
+                    }
+                    p = data + std::max(3, n);
                     break;
+                }
                 case 3:
                     p = data + 3;
                     break;
                 case 4:
-                    for (int k = 4; k < count * 4; k++)
-                        WriteByte(data + k, uint8_t(ReadByte(data + k) + ReadByte(data + k - 4)));
-                    p = data + std::max(4, count * 4);
+                {
+                    int n = count * 4;
+                    if (n > 4)
+                    {
+                        uint8_t* ptr = Bytes(data, n);
+                        int k = 4;
+#if defined(__wasm_simd128__)
+                        const v128_t kZero = wasm_i8x16_const_splat(0);
+                        v128_t carry = wasm_v128_load32_splat(ptr);
+                        for (; k + 16 <= n; k += 16)
+                        {
+                            v128_t v = wasm_v128_load(ptr + k);
+                            v = wasm_i8x16_add(v, wasm_i8x16_shuffle(kZero, v, 0, 0, 0, 0, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27));
+                            v = wasm_i8x16_add(v, wasm_i8x16_shuffle(kZero, v, 0, 0, 0, 0, 0, 0, 0, 0, 16, 17, 18, 19, 20, 21, 22, 23));
+                            v = wasm_i8x16_add(v, carry);
+                            wasm_v128_store(ptr + k, v);
+                            carry = wasm_i32x4_shuffle(v, v, 3, 3, 3, 3);
+                        }
+#endif
+                        for (; k < n; k++)
+                            ptr[k] = uint8_t(ptr[k] + ptr[k - 4]);
+                    }
+                    p = data + std::max(4, n);
                     break;
+                }
                 case 5:
                     p = data + 4;
                     break;
@@ -173,21 +204,90 @@ void ScnVm::FillPicture(int picture, int frame, int x, int y, int w, int h, int 
         return;
     if (bytes == 4)
     {
-        openshiina::Bytes row(size_t(uint32_t(line) >> 2) * 4);
-        for (size_t k = 0; k < row.size(); k += 4)
-            std::memcpy(&row[k], &color, 4);
+        int line4 = int(uint32_t(line) >> 2) * 4;
+        if (line4 <= 0)
+            return;
+        if (color == 0)
+        {
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+            if (h > 0 && stride > 0)
+            {
+                int64_t total = int64_t(h - 1) * stride + line4;
+                if (total > 0 && total <= (1LL << 30))
+                {
+                    if (uint8_t* base = m_memory->TryBlockMutable(uint32_t(dst), total))
+                    {
+                        for (int r = 0; r < h; r++)
+                            std::memset(base + int64_t(r) * stride, 0, size_t(line4));
+                        return;
+                    }
+                }
+            }
+#endif
+            for (int r = 0; r < h; r++, dst += stride)
+                FillMemory(dst, line4, 0);
+            return;
+        }
+        EnsureRows(dst, stride, h, line4);
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+        if (h > 0 && stride > 0)
+        {
+            int64_t total = int64_t(h - 1) * stride + line4;
+            if (total > 0 && total <= (1LL << 30))
+            {
+                if (uint8_t* base = m_memory->TryBlockMutable(uint32_t(dst), total))
+                {
+                    for (int r = 0; r < h; r++)
+                    {
+                        uint8_t* p = base + int64_t(r) * stride;
+                        int k = 0;
+#if defined(__wasm_simd128__)
+                        v128_t fill = wasm_i32x4_splat(color);
+                        for (; k + 16 <= line4; k += 16)
+                            wasm_v128_store(p + k, fill);
+#endif
+                        for (; k < line4; k += 4)
+                            std::memcpy(p + k, &color, 4);
+                    }
+                    return;
+                }
+            }
+        }
+#endif
         for (int r = 0; r < h; r++, dst += stride)
-            WriteBytes(dst, row);
+        {
+            uint8_t* p = Bytes(dst, line4);
+            int k = 0;
+#if defined(__wasm_simd128__)
+            v128_t fill = wasm_i32x4_splat(color);
+            for (; k + 16 <= line4; k += 16)
+                wasm_v128_store(p + k, fill);
+#endif
+            for (; k < line4; k += 4)
+                std::memcpy(p + k, &color, 4);
+        }
         return;
     }
     uint8_t b0 = uint8_t(color >> 16), b1 = uint8_t(color >> 24), b2 = uint8_t(color >> 8);
+    if (b0 == 0 && b1 == 0 && b2 == 0)
+    {
+        if (line > 0)
+            for (int r = 0; r < h; r++, dst += stride)
+                FillMemory(dst, line, 0);
+        return;
+    }
+    if (line > 0)
+        EnsureRows(dst, stride, h, line);
     for (int r = 0; r < h; r++, dst += stride)
+    {
+        uint8_t* p = line > 0 ? Bytes(dst, line) : nullptr;
         for (int k = 0; uint32_t(k) < uint32_t(line); k += 3)
         {
-            WriteByte(dst + k, b0);
-            WriteByte(dst + k + 1, b1);
-            WriteByte(dst + k + 2, b2);
+            p[k] = b0;
+            p[k + 1] = b1;
+            p[k + 2] = b2;
         }
+    }
 }
 
 void ScnVm::RegisterPictures()

@@ -17,6 +17,9 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
 
 #include "formats/AsfAudio.h"
 #include "formats/AsfFile.h"
@@ -579,24 +582,37 @@ void ScnVm::SurfaceToPicture(int picture, int frame, int x, int y, int w, int h,
     if (y < 0 || x < 0)
         return;
     int dst = Read32(f + 0x14 + 4 * y) + bytes * x + 8;
-    std::vector<uint8_t> line(size_t(width) * 3);
-    std::vector<uint8_t> wide(bytes == 4 ? size_t(width) * 4 : 0);
+    if (bytes == 3)
+    {
+        EnsureRows(dst, stride, rows, width * 3);
+        for (int row = 0; row < rows; row++, src += pitch, dst += stride)
+            CopyMemory(dst, src, width * 3);
+        return;
+    }
+    EnsureRows(dst, stride, rows, width * 4);
+    openshiina::Bytes srcSpare;
     for (int row = 0; row < rows; row++, src += pitch, dst += stride)
     {
-        if (wide.empty())
+        const uint8_t* sp = ReadView(src, width * 3, srcSpare);
+        uint8_t* dp = Bytes(dst, width * 4);
+        int k = 0;
+#if defined(__wasm_simd128__)
+        const v128_t kFF = wasm_i8x16_const_splat(int8_t(0xFF));
+        // Stop while >= 6 pixels (18 source bytes >= 16-byte load) remain so sp + k*3 + 16 is in bounds.
+        for (; k + 6 <= width; k += 4)
         {
-            CopyMemory(dst, src, width * 3);
-            continue;
+            v128_t v = wasm_v128_load(sp + k * 3);
+            v128_t abgr = wasm_i8x16_shuffle(v, kFF, 16, 0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11);
+            wasm_v128_store(dp + k * 4, abgr);
         }
-        ReadBytes(src, line.data(), int(line.size()));
-        for (int k = 0; k < width; k++)
+#endif
+        for (; k < width; k++)
         {
-            wide[size_t(k) * 4] = 0xFF;
-            wide[size_t(k) * 4 + 1] = line[size_t(k) * 3];
-            wide[size_t(k) * 4 + 2] = line[size_t(k) * 3 + 1];
-            wide[size_t(k) * 4 + 3] = line[size_t(k) * 3 + 2];
+            dp[size_t(k) * 4] = 0xFF;
+            dp[size_t(k) * 4 + 1] = sp[size_t(k) * 3];
+            dp[size_t(k) * 4 + 2] = sp[size_t(k) * 3 + 1];
+            dp[size_t(k) * 4 + 3] = sp[size_t(k) * 3 + 2];
         }
-        WriteBytes(dst, wide.data(), int(wide.size()));
     }
 }
 

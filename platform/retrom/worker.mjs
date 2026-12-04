@@ -202,7 +202,10 @@ let cursorY = 0;
 const screenshotTracker = new ScreenshotTracker();
 let pendingSaveScreenshot = null; // { rgba: Uint8Array, width, height } | null
 let gameplayEpochAtLastInput = 0;
-let pendingSaveBatch = null; // { gpAtInput, gpAtWrite, framesLeft, shot } | null
+// Map<normalizedRelPath | "*", { gpAtInput, gpAtWrite, framesLeft, shot, inMenuAtWrite }>
+const pendingSaveWrites = new Map();
+const MENU_SAVE_SETTLE_FRAMES = 8;
+const GAMEPLAY_SAVE_SETTLE_FRAMES = 36;
 
 function getLiveRgbaView() {
   if (!wasm || width <= 0 || height <= 0) return null;
@@ -267,50 +270,140 @@ function pushStatus(type = "status", force = false) {
   });
 }
 
+function normalizeEventSaveKey(rawName) {
+  if (!rawName) return "*";
+  const cleaned = String(rawName).replace(/\\/g, "/").replace(/^\/+/, "");
+  return cleaned ? cleaned.toLowerCase() : "*";
+}
+
 function scheduleSaveWrite(rawName = "") {
   if (!wasm || !saveStore) return;
   const curGp = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
+  const key = normalizeEventSaveKey(rawName);
+  if (key !== "*") {
+    saveStore.notePresentFiles([key]);
+  }
   // Avoid copying an 8.3 MB 1080p screenshot on every click for known rolling auto/system files.
-  const skipShot = Boolean(rawName && saveStore.isLikelyRollingOrGlobal(rawName));
+  const skipShot = curGp <= 0 || Boolean(rawName && saveStore.isLikelyRollingOrGlobal(rawName));
   const shot = skipShot ? null : captureCandidateScreenshot(curGp);
-  if (!pendingSaveBatch) {
-    pendingSaveBatch = {
+  const inMenu = screenshotTracker.inMenu;
+  const existing = pendingSaveWrites.get(key);
+  if (!existing) {
+    const settleFrames =
+      inMenu || skipShot ? MENU_SAVE_SETTLE_FRAMES : GAMEPLAY_SAVE_SETTLE_FRAMES;
+    pendingSaveWrites.set(key, {
       gpAtInput: gameplayEpochAtLastInput,
       gpAtWrite: curGp,
-      framesLeft: 8,
+      framesLeft: settleFrames,
       shot,
-    };
+      inMenuAtWrite: inMenu,
+    });
   } else {
-    pendingSaveBatch.framesLeft = Math.max(pendingSaveBatch.framesLeft, 4);
-    if (shot && (!pendingSaveBatch.shot || shot.source === "engine-thumbnail")) {
-      pendingSaveBatch.shot = shot;
+    // If dialogue already advanced since the first queued write for this file, flush immediately
+    // as a rolling auto-save so it is permanently classified into global/.
+    if (curGp > existing.gpAtWrite) {
+      flushPendingSaveEntries([key], false);
+      return;
+    }
+    if (inMenu && existing.inMenuAtWrite) {
+      existing.framesLeft = Math.max(existing.framesLeft, 4);
+    }
+    if (shot && (!existing.shot || shot.source === "engine-thumbnail")) {
+      existing.shot = shot;
     }
   }
 }
 
-function flushPendingSaveBatch(forceSyncEvenIfEmpty = false) {
-  if (!wasm || !saveStore) return;
-  if (!pendingSaveBatch && !forceSyncEvenIfEmpty) return;
-  const batch = pendingSaveBatch;
-  pendingSaveBatch = null;
-  const currentGp = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
-  const dialogueAdvancedSinceInput = batch
-    ? currentGp > batch.gpAtInput || currentGp > batch.gpAtWrite
-    : currentGp > gameplayEpochAtLastInput;
-  syncWasmSavesIntoStore(dialogueAdvancedSinceInput, batch?.shot || null, Boolean(batch));
+function flushMenuPendingSaves() {
+  if (!pendingSaveWrites.size) return;
+  const menuKeys = [];
+  for (const [key, entry] of pendingSaveWrites) {
+    if (entry.inMenuAtWrite) menuKeys.push(key);
+  }
+  if (menuKeys.length > 0) {
+    flushPendingSaveEntries(menuKeys, false);
+  }
 }
 
-function syncWasmSavesIntoStore(dialogueAdvancedSinceInput = false, preCapturedShot = null, fromEvent = false) {
+function tickPendingSaves(forceAll = false) {
+  if (!wasm || !saveStore) return;
+  if (pendingSaveWrites.size === 0) {
+    if (forceAll) {
+      const currentGp = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
+      syncWasmSavesIntoStore(null, currentGp > gameplayEpochAtLastInput, null, false, currentGp);
+    }
+    return;
+  }
+  const currentGp = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
+  const readyKeys = [];
+  for (const [key, entry] of pendingSaveWrites) {
+    entry.framesLeft -= 1;
+    const advanced = currentGp > entry.gpAtInput || currentGp > entry.gpAtWrite;
+    if (forceAll || advanced || entry.framesLeft <= 0) {
+      readyKeys.push(key);
+    }
+  }
+  if (readyKeys.length > 0) {
+    flushPendingSaveEntries(readyKeys, forceAll);
+  }
+}
+
+function flushPendingSaveEntries(keys, syncAllRemaining = false) {
+  if (!wasm || !saveStore) return;
+  const currentGp = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
+  const flushedMap = new Map();
+  let chosenShot = null;
+  let wildcardAdvanced = null;
+  for (const key of keys) {
+    const entry = pendingSaveWrites.get(key);
+    if (!entry) continue;
+    pendingSaveWrites.delete(key);
+    const advanced = currentGp > entry.gpAtInput || currentGp > entry.gpAtWrite;
+    if (key === "*") {
+      wildcardAdvanced = wildcardAdvanced === null ? advanced : wildcardAdvanced || advanced;
+    } else {
+      flushedMap.set(key, advanced);
+    }
+    if (!advanced && entry.shot && (!chosenShot || entry.shot.source === "engine-thumbnail")) {
+      chosenShot = entry.shot;
+    }
+  }
+  const defaultAdvanced =
+    wildcardAdvanced !== null ? wildcardAdvanced : currentGp > gameplayEpochAtLastInput;
+  const filterKeys = syncAllRemaining || wildcardAdvanced !== null ? null : flushedMap;
+  syncWasmSavesIntoStore(filterKeys, defaultAdvanced, chosenShot, true, currentGp);
+}
+
+function syncWasmSavesIntoStore(
+  perFileAdvancedMap = null,
+  defaultDialogueAdvanced = false,
+  preCapturedShot = null,
+  fromEvent = false,
+  currentGp = 0,
+) {
   if (!wasm || !saveStore) return;
   const count = wasm._osi_save_count();
   const hasVersions = typeof wasm._osi_save_version === "function";
   const present = new Set();
-  let anySavePoint = false;
+  const indexed = [];
   for (let i = 0; i < count; i += 1) {
     const pathPtr = wasm._osi_save_path(i);
     const rel = wasm.UTF8ToString(pathPtr);
     if (!rel) continue;
+    const key = normalizeEventSaveKey(rel);
     present.add(rel);
+    indexed.push({i, rel, key});
+  }
+  // Inform SaveStore of all present VFS save paths first so structural per-slot detection
+  // sees explicit numbered files before unnumbered companion files written in the same frame.
+  saveStore.notePresentFiles(present);
+
+  let anySavePoint = false;
+  for (const {i, rel, key} of indexed) {
+    if (perFileAdvancedMap && !perFileAdvancedMap.has(key)) {
+      // Leave unrelated files still waiting in pendingSaveWrites untouched until their own window settles.
+      if (pendingSaveWrites.has(key)) continue;
+    }
     if (hasVersions) {
       const ver = wasm._osi_save_version(i) >>> 0;
       if (ver !== 0 && syncedSaveVersions.get(rel) === ver) {
@@ -321,7 +414,9 @@ function syncWasmSavesIntoStore(dialogueAdvancedSinceInput = false, preCapturedS
     const size = wasm._osi_save_size(i);
     const dataPtr = wasm._osi_save_data(i);
     const bytes = size > 0 && dataPtr ? wasm.HEAPU8.subarray(dataPtr, dataPtr + size) : new Uint8Array(0);
-    const res = saveStore.write(rel, bytes, {dialogueAdvancedSinceInput});
+    const dialogueAdvancedSinceInput =
+      perFileAdvancedMap && perFileAdvancedMap.has(key) ? perFileAdvancedMap.get(key) : defaultDialogueAdvanced;
+    const res = saveStore.write(rel, bytes, {dialogueAdvancedSinceInput, gameplayEpoch: currentGp});
     if (res.isSavePoint) anySavePoint = true;
   }
   // Remove any deleted save files no longer present in WASM VFS
@@ -334,7 +429,7 @@ function syncWasmSavesIntoStore(dialogueAdvancedSinceInput = false, preCapturedS
   if (anySavePoint) {
     const chosen =
       preCapturedShot ||
-      captureCandidateScreenshot(typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0);
+      captureCandidateScreenshot(currentGp);
     if (chosen) {
       pendingSaveScreenshot = {rgba: chosen.rgba, width: chosen.width, height: chosen.height};
     }
@@ -488,7 +583,7 @@ function handleInput(input) {
     cursorY = input.y | 0;
     const pt = makePointLParam(cursorX, cursorY);
     if (input.pressed) {
-      flushPendingSaveBatch();
+      flushMenuPendingSaves();
       saveStore?.markUserInteraction();
       gameplayEpochAtLastInput = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
       screenshotTracker.onUserInput(input.button === 2, getLiveRgbaView());
@@ -506,7 +601,7 @@ function handleInput(input) {
     return;
   }
   if (input.kind === "wheel") {
-    flushPendingSaveBatch();
+    flushMenuPendingSaves();
     saveStore?.markUserInteraction();
     gameplayEpochAtLastInput = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
     screenshotTracker.onUserInput(false, getLiveRgbaView());
@@ -520,7 +615,7 @@ function handleInput(input) {
     if (!mapped) return;
     const [vk, scan] = mapped;
     if (input.pressed) {
-      flushPendingSaveBatch();
+      flushMenuPendingSaves();
       saveStore?.markUserInteraction();
       gameplayEpochAtLastInput = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
       screenshotTracker.onUserInput(vk === 0x1b, getLiveRgbaView());
@@ -565,15 +660,10 @@ function tick() {
     frames += 1;
     if (sharedReadState) Atomics.store(sharedReadState, 2, frames);
     presentFrame(false);
-    if (pendingSaveBatch) {
-      pendingSaveBatch.framesLeft -= 1;
-      if (pendingSaveBatch.framesLeft <= 0 || rc === 0) {
-        flushPendingSaveBatch();
-      }
-    }
+    tickPendingSaves(rc === 0);
     pushStatus("status", false);
     if (rc === 0) {
-      flushPendingSaveBatch();
+      tickPendingSaves(true);
       running = false;
       ended = true;
       pushStatus("status", true);
@@ -785,7 +875,7 @@ self.onmessage = async event => {
       return;
     }
     if (msg.type === "export") {
-      flushPendingSaveBatch(true);
+      tickPendingSaves(true);
       const needsShot = saveStore.hasUnexportedSavePoint();
       let shotBlob = null;
       let rgbaTransfer = null;

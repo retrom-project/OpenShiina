@@ -7,6 +7,9 @@
 #include <cstring>
 #include <new>
 #include <string>
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
 
 #ifndef OPENSHIINA_PORTABLE_MEMORY
 #ifdef __SWITCH__
@@ -105,6 +108,18 @@ namespace {
 bool IsAllZero(const uint8_t* data, size_t n)
 {
     size_t i = 0;
+#if defined(__wasm_simd128__)
+    for (; i + 64 <= n; i += 64)
+    {
+        v128_t a = wasm_v128_or(wasm_v128_load(data + i), wasm_v128_load(data + i + 16));
+        v128_t b = wasm_v128_or(wasm_v128_load(data + i + 32), wasm_v128_load(data + i + 48));
+        if (wasm_v128_any_true(wasm_v128_or(a, b)))
+            return false;
+    }
+    for (; i + 16 <= n; i += 16)
+        if (wasm_v128_any_true(wasm_v128_load(data + i)))
+            return false;
+#endif
     for (; i + 8 <= n; i += 8)
     {
         uint64_t w;
@@ -186,10 +201,19 @@ void ScnAddressSpace::FillBytes(uint32_t address, int64_t length, uint8_t value)
     NotifyWriteWrapped(address, length);
     if (value == 0)
     {
-        int64_t first = std::min(length, Size - int64_t(address));
-        Discard(address, first);
-        if (length > first)
-            Discard(0, length - first);
+        // Zero already-committed pages in place without freeing/re-allocating reusable frame
+        // buffers via Discard(); uncommitted pages already read as zero and stay uncommitted.
+        // Whole-span release happens on ScnVm::Free() via ClearRange() -> Discard().
+        while (length > 0)
+        {
+            uint32_t off = address & uint32_t(kPartSize - 1);
+            int64_t n = std::min<int64_t>(length, kPartSize - off);
+            int p = int(address >> kPartBits);
+            if (m_pages[p].Ptr)
+                std::memset(m_pages[p].Ptr + off, 0, size_t(n));
+            length -= n;
+            address = uint32_t(address + uint32_t(n));
+        }
         return;
     }
     while (length > 0)
