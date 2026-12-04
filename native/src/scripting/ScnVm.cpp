@@ -297,9 +297,36 @@ int ScnVm::TryAllocate(int bytes)
     if (bytes < 0 || int64_t(bytes) > int64_t(HighHeapEnd) - HighHeapRegion)
         return 0;
     int size = (std::max(bytes, 4) + 15) & ~15;
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    // Align large blocks (>= 512 KiB) to whole 1 MiB spans so Discard() frees them cleanly back
+    // to Wasm32 heap without staying pinned beside small long-lived allocations.
+    constexpr int kLargeThreshold = 512 * 1024;
+    constexpr int kPageAlign = 1 << 20;
+    bool pageAligned = size >= kLargeThreshold;
+    if (pageAligned)
+        size = (size + (kPageAlign - 1)) & ~(kPageAlign - 1);
+#endif
     // The smallest free range it fits in
     int best = -1, bestSize = 0x7FFFFFFF;
     for (const auto& [start, length] : m_freeRanges)
+    {
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+        if (pageAligned)
+        {
+            int aligned = (start + (kPageAlign - 1)) & ~(kPageAlign - 1);
+            int pad = aligned - start;
+            if (pad < 0 || length < pad + size)
+                continue;
+            if (length < bestSize)
+            {
+                best = start;
+                bestSize = length;
+                if (pad == 0 && length == size)
+                    break;
+            }
+            continue;
+        }
+#endif
         if (length >= size && length < bestSize)
         {
             best = start;
@@ -307,20 +334,52 @@ int ScnVm::TryAllocate(int bytes)
             if (length == size)
                 break;
         }
+    }
     int at;
     if (best >= 0)
     {
         m_freeRanges.erase(best);
-        if (bestSize > size)
-            m_freeRanges[best + size] = bestSize - size;
-        at = best;
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+        if (pageAligned)
+        {
+            int aligned = (best + (kPageAlign - 1)) & ~(kPageAlign - 1);
+            int pad = aligned - best;
+            if (pad > 0)
+                m_freeRanges[best] = pad;
+            int tail = bestSize - pad - size;
+            if (tail > 0)
+                m_freeRanges[aligned + size] = tail;
+            at = aligned;
+        }
+        else
+#endif
+        {
+            if (bestSize > size)
+                m_freeRanges[best + size] = bestSize - size;
+            at = best;
+        }
     }
     // The heap must not grow into the code of the modules; then the high heap, for a large
     // address aware game
-    else if (int64_t(m_heapTop) + size <= CodeRegion)
+    else if ([&]() {
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+        int cand = pageAligned ? ((m_heapTop + (kPageAlign - 1)) & ~(kPageAlign - 1)) : m_heapTop;
+        return int64_t(cand) + size <= CodeRegion;
+#else
+        return int64_t(m_heapTop) + size <= CodeRegion;
+#endif
+    }())
     {
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+        int cand = pageAligned ? ((m_heapTop + (kPageAlign - 1)) & ~(kPageAlign - 1)) : m_heapTop;
+        if (cand > m_heapTop)
+            m_freeRanges[m_heapTop] = cand - m_heapTop;
+        at = cand;
+        m_heapTop = at + size;
+#else
         at = m_heapTop;
         m_heapTop = at + size;
+#endif
     }
     else if (int64_t(uint32_t(m_highTop)) + size <= int64_t(HighHeapEnd) && LargeAddressAware())
     {

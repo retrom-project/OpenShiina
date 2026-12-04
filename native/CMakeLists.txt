@@ -42,10 +42,21 @@ target_include_directories(miniz SYSTEM PUBLIC third_party/miniz)
 # Only the mz_ names: the zlib ones would be inline functions each file leaves unused
 target_compile_definitions(miniz PUBLIC MINIZ_NO_ZLIB_COMPATIBLE_NAMES)
 
+add_library(zstd_dec STATIC third_party/zstd/zstddeclib.c)
+target_include_directories(zstd_dec SYSTEM PUBLIC third_party/zstd)
+target_compile_definitions(zstd_dec PRIVATE ZSTD_DISABLE_ASM=1)
+if(MSVC)
+    target_compile_options(zstd_dec PRIVATE /w)
+else()
+    target_compile_options(zstd_dec PRIVATE -w -O3)
+endif()
+
 add_library(openshiina_core STATIC
     src/archives/Decoder.cpp
     src/archives/EncryptionScheme.cpp
     src/archives/FormatManager.cpp
+    src/archives/PeSchemeRecovery.cpp
+    src/archives/Pk02Archive.cpp
     src/archives/WarcOpener.cpp
     src/archives/WarcRangeDecoder.cpp
     src/formats/AsfAudio.cpp
@@ -121,6 +132,7 @@ add_library(openshiina_core STATIC
     src/scripting/ScnVm.Warp.cpp
     src/scripting/ScnVm.Window.cpp
     src/scripting/VectorRows.cpp
+    src/scripting/X86Cpu.cpp
     src/scripting/X86Decoder.cpp
     src/scripting/X86Routine.cpp
     src/text/Text.cpp
@@ -131,13 +143,13 @@ add_library(openshiina_core STATIC
 if(WIN32)
     target_sources(openshiina_core PRIVATE src/platform/GdiFonts.cpp src/platform/GdiShapes.cpp)
     target_link_libraries(openshiina_core PUBLIC gdi32)
-elseif(UNIX AND NOT NINTENDO_SWITCH AND NOT ANDROID)
+elseif(UNIX AND NOT NINTENDO_SWITCH AND NOT ANDROID AND NOT EMSCRIPTEN)
     find_package(Threads REQUIRED)
     target_link_libraries(openshiina_core PUBLIC Threads::Threads)
 endif()
 target_include_directories(openshiina_core PUBLIC src)
 target_include_directories(openshiina_core SYSTEM PUBLIC third_party/json)
-target_link_libraries(openshiina_core PUBLIC miniz)
+target_link_libraries(openshiina_core PUBLIC miniz zstd_dec)
 
 if(MSVC)
     # /fp:precise: no contractions of a * b + c, as in the C# player
@@ -299,6 +311,11 @@ if(NINTENDO_SWITCH)
     set_property(TARGET player APPEND PROPERTY LINK_DEPENDS ${PLAYER_SHADERS})
     nx_generate_nacp(player.nacp NAME "OpenShiina" AUTHOR "kagaminehaku" VERSION "${OPENSHIINA_NACP_VERSION}")
     nx_create_nro(player NACP player.nacp ICON "${CMAKE_CURRENT_SOURCE_DIR}/player/icon.jpg" ROMFS "${PLAYER_ROMFS}" OUTPUT OpenShiina.nro)
+elseif(EMSCRIPTEN)
+    add_library(openshiina_engine_static STATIC src/api/Engine.cpp)
+    target_include_directories(openshiina_engine_static PUBLIC include)
+    target_link_libraries(openshiina_engine_static PUBLIC openshiina_core openshiina_audio)
+    target_compile_options(openshiina_engine_static PRIVATE -Wall -Wextra -O3)
 else()
     # The engine as a library for the players in other languages (include/openshiina.h, docs/hybrid.md):
     # one file with the C++ and C runtimes in it, only the os_ functions exported

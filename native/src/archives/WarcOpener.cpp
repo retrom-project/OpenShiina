@@ -466,12 +466,8 @@ bool WarcOpener::IsWarc(ArcView& file)
 
 std::optional<int> WarcOpener::ArchiveVersion(const std::string& path)
 {
-    std::FILE* file = Files::Open(path, "rb");
-    if (!file)
-        return std::nullopt;
     uint8_t head[8];
-    size_t got = std::fread(head, 1, 8, file);
-    std::fclose(file);
+    uint32_t got = Files::ReadAt(path, 0, head, 8);
     if (got != 8 || std::memcmp(head, "WARC 1.", 7) != 0)
         return std::nullopt;
     int minor = head[7] - '0';

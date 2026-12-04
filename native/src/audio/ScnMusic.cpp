@@ -254,6 +254,105 @@ private:
     int m_channels = 0, m_rate = 0;
 };
 
+/// Streaming MPEG audio source fed incrementally by StreamingMpegVideo.
+class StreamingMpegAudioSource final : public SampleSource
+{
+public:
+    explicit StreamingMpegAudioSource(std::shared_ptr<scripting::StreamingAudioBuffer> pipe)
+        : m_pipe(std::move(pipe))
+    {
+        mp3dec_init(&m_decoder);
+        if (m_pipe)
+        {
+            std::lock_guard guard(m_pipe->Lock);
+            if (m_pipe->HasHeader && m_pipe->Channels >= 1 && m_pipe->Channels <= 2 && m_pipe->Rate > 0)
+            {
+                m_channels = m_pipe->Channels;
+                m_rate = m_pipe->Rate;
+            }
+            else if (m_pipe->ReadPos < m_pipe->Data.size())
+            {
+                mp3dec_frame_info_t info{};
+                size_t at = m_pipe->ReadPos;
+                while (at < m_pipe->Data.size())
+                {
+                    int samples = mp3dec_decode_frame(&m_decoder, m_pipe->Data.data() + at, int(m_pipe->Data.size() - at), nullptr, &info);
+                    if (info.frame_bytes == 0)
+                        break;
+                    if (samples > 0 || info.channels > 0)
+                    {
+                        m_channels = info.channels;
+                        m_rate = info.hz;
+                        break;
+                    }
+                    at += size_t(info.frame_bytes);
+                }
+                mp3dec_init(&m_decoder);
+            }
+        }
+        if (m_channels < 1 || m_channels > 2 || m_rate <= 0)
+        {
+            m_channels = 2;
+            m_rate = 44100;
+        }
+    }
+
+    int Channels() const override { return m_channels; }
+    int Rate() const override { return m_rate; }
+
+    int Read(float* buffer, int count) override
+    {
+        count -= count % m_channels;
+        int total = 0;
+        while (total < count)
+        {
+            if (m_at < m_decoded)
+            {
+                int n = std::min(m_decoded - m_at, count - total);
+                for (int i = 0; i < n; i++)
+                    buffer[total + i] = m_pcm[size_t(m_at + i)] / 32768.0f;
+                m_at += n;
+                total += n;
+                continue;
+            }
+            if (!m_pipe)
+                break;
+            int samples = 0;
+            mp3dec_frame_info_t info{};
+            bool eof = false;
+            {
+                std::lock_guard guard(m_pipe->Lock);
+                eof = m_pipe->Eof;
+                size_t avail = m_pipe->Data.size() > m_pipe->ReadPos ? m_pipe->Data.size() - m_pipe->ReadPos : 0;
+                if (avail >= 4 && (avail >= 2048 || eof))
+                {
+                    samples = mp3dec_decode_frame(&m_decoder, m_pipe->Data.data() + m_pipe->ReadPos, int(avail), m_pcm, &info);
+                    if (info.frame_bytes > 0)
+                        m_pipe->ReadPos += size_t(info.frame_bytes);
+                }
+            }
+            if (info.frame_bytes == 0)
+            {
+                if (eof)
+                    break;
+                // Waiting for next video demux chunk: output silence so voice stays alive.
+                std::fill(buffer + total, buffer + count, 0.0f);
+                return count;
+            }
+            m_decoded = info.channels == m_channels ? samples * m_channels : 0;
+            m_at = 0;
+        }
+        return total;
+    }
+
+private:
+    std::shared_ptr<scripting::StreamingAudioBuffer> m_pipe;
+    mp3dec_t m_decoder{};
+    mp3d_sample_t m_pcm[MINIMP3_MAX_SAMPLES_PER_FRAME] = {};
+    int m_decoded = 0, m_at = 0;
+    int m_channels = 2, m_rate = 44100;
+};
+
 /// A Windows Media movie's sound (formats/AsfAudio's packed stream) decoded as it is read (C#: into
 /// a WAVE first).
 class WmaSource final : public SampleSource
@@ -325,7 +424,16 @@ ScnMusic::~ScnMusic()
 int ScnMusic::Open(const Bytes& file)
 {
     int id = m_next++;
-    m_streams[id] = Stream{file, nullptr, 1};
+    m_streams[id] = Stream{file, nullptr, nullptr, 1};
+    return id;
+}
+
+int ScnMusic::OpenStream(std::shared_ptr<scripting::StreamingAudioBuffer> stream)
+{
+    if (!stream)
+        return 0;
+    int id = m_next++;
+    m_streams[id] = Stream{Bytes{}, std::move(stream), nullptr, 1};
     return id;
 }
 
@@ -347,7 +455,10 @@ void ScnMusic::Play(int stream, bool loop)
     Halt(s);
     try
     {
-        s.Voice = m_mixer.Start(OpenSource(s.File, loop), s.Gain);
+        auto source = s.Pipe
+            ? std::unique_ptr<SampleSource>(std::make_unique<StreamingMpegAudioSource>(s.Pipe))
+            : OpenSource(s.File, loop);
+        s.Voice = m_mixer.Start(std::move(source), s.Gain);
     }
     catch (const std::exception&)
     {

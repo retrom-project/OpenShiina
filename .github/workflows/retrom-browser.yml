@@ -1,0 +1,97 @@
+name: Retrom browser
+on:
+  pull_request:
+    branches: [retrom/0.9.1.1]
+  push:
+    tags: [retrom-core-0.9.1.1-r*]
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.15.0
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build
+      - name: Cache emsdk 6.0.9
+        id: emsdk-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/retrom-emsdk-6.0.9
+          key: emsdk-6.0.9-5eb0bde75856-ubuntu-24.04
+      - name: Setup pinned emsdk 6.0.9
+        run: |
+          set -euo pipefail
+          EMSDK_DIR="$HOME/.cache/retrom-emsdk-6.0.9"
+          if [[ ! -x "$EMSDK_DIR/upstream/emscripten/emcmake" ]]; then
+            rm -rf "$EMSDK_DIR"
+            git init "$EMSDK_DIR"
+            git -C "$EMSDK_DIR" remote add origin https://github.com/emscripten-core/emsdk.git
+            git -C "$EMSDK_DIR" fetch --depth 1 origin 5eb0bde7585670252e8ba05e9d361627bffd08b5
+            git -C "$EMSDK_DIR" checkout --detach FETCH_HEAD
+            "$EMSDK_DIR/emsdk" install 6.0.9
+            "$EMSDK_DIR/emsdk" activate 6.0.9
+          fi
+          echo "EMSDK=$EMSDK_DIR" >> "$GITHUB_ENV"
+      - name: Build native C++ core and run unit checks
+        run: |
+          set -euo pipefail
+          cmake -S native -B "$RUNNER_TEMP/host-test" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-DOPENSHIINA_PORTABLE_MEMORY=1"
+          cmake --build "$RUNNER_TEMP/host-test" --target openshiina_engine kernelcheck -j4
+          "$RUNNER_TEMP/host-test/kernelcheck"
+      - name: Build and verify immutable browser distribution
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" = tag ]]; then
+            git branch -f retrom/0.9.1.1 origin/retrom/0.9.1.1
+            raw_tag_ref="refs/retrom-release/$GITHUB_REF_NAME"
+            git fetch --no-tags origin "refs/tags/$GITHUB_REF_NAME:$raw_tag_ref"
+            RETROM_RELEASE_TAG_REF="$raw_tag_ref" python3 tools/build_retrom_release.py "$RUNNER_TEMP/release" "$GITHUB_REF_NAME"
+          else
+            python3 tools/build_retrom_release.py "$RUNNER_TEMP/release" retrom-core-0.9.1.1-r1-rc.1 --check
+          fi
+          python3 tools/build_retrom_release.py "$RUNNER_TEMP/release" --verify
+      - name: Rebuild cleanly and compare every asset
+        run: |
+          set -euo pipefail
+          rm -rf build/wasm
+          .github/rpg-runtime/build-candidate.sh "$RUNNER_TEMP/repeat"
+          python3 - "$RUNNER_TEMP/release" "$RUNNER_TEMP/repeat" <<'PY'
+          import pathlib, sys
+          left, right = map(pathlib.Path, sys.argv[1:])
+          for path in left.iterdir():
+              if path.name != 'rpg-runtime-release.json':
+                  assert path.read_bytes() == (right / path.name).read_bytes(), path.name
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: retrom-browser
+          path: ${{ runner.temp }}/release/*
+  publish:
+    if: github.ref_type == 'tag'
+    needs: browser
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: retrom-browser
+          path: release-input
+      - name: Publish immutable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          flags=()
+          if [[ "$GITHUB_REF_NAME" = *-rc.* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" release-input/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${flags[@]}"

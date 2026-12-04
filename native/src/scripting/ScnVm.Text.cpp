@@ -110,7 +110,7 @@ const openshiina::Bytes& Zenkaku()
     return table;
 }
 
-bool IsLead(int b) { return (b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC); }
+bool IsLead(int b) { return Text::IsLeadByte(uint8_t(b)); }
 
 // 0xFB403C / 0xFA0F90 (FUN_00408EB0): for destination alpha da and source alpha sa (index da | sa
 // << 8), the source's share of the result and the result's alpha
@@ -1233,7 +1233,7 @@ int ScnVm::TakeChar(int rec)
     int length = IsLead(b) ? 2 : 1;
     S(rec, RChar, 0);
     WriteBytes(rec + 4 * RChar, ReadBytes(p, length));
-    if (length == 1 && G(rec, RZenkaku) != 0 && (G(rec, RZenkakuSpace) != 0 || b != ' '))
+    if (length == 1 && Text::GetActiveEncoding() == Text::Encoding::Cp932 && G(rec, RZenkaku) != 0 && (G(rec, RZenkakuSpace) != 0 || b != ' '))
     {
         int i = b + (G(rec, RKatakana) != 0 ? 0x100 : 0);
         WriteBytes(rec + 4 * RChar, &Zenkaku()[size_t(2 * i)], 2);

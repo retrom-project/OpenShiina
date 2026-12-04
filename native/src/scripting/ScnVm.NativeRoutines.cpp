@@ -24,7 +24,7 @@ namespace {
 
 uint32_t ByteSwap(uint32_t v) { return v << 24 | (v & 0xFF00) << 8 | (v >> 8 & 0xFF00) | v >> 24; }
 
-bool IsLead(int b) { return (b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC); }
+bool IsLead(int b) { return Text::IsLeadByte(uint8_t(b)); }
 
 /// a-z to A-Z (the x86 code compares signed bytes: 80-FF stay).
 void UpperAscii(uint8_t* bytes, size_t length)

@@ -26,6 +26,7 @@ public:
     ~ScnMusic() override;
 
     int Open(const Bytes& file) override;
+    int OpenStream(std::shared_ptr<scripting::StreamingAudioBuffer> stream) override;
     void Close(int stream) override;
     void Play(int stream, bool loop) override;
     void Stop(int stream) override;
@@ -38,6 +39,7 @@ private:
     struct Stream
     {
         Bytes File;
+        std::shared_ptr<scripting::StreamingAudioBuffer> Pipe;
         std::shared_ptr<ScnVoice> Voice;
         float Gain = 1;
     };

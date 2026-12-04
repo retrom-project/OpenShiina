@@ -16,6 +16,7 @@
 #include <string>
 
 #include "archives/FormatManager.h"
+#include "archives/PeSchemeRecovery.h"
 #include "audio/ScnMixer.h"
 #include "audio/ScnMusic.h"
 #include "audio/ScnSound.h"
@@ -39,7 +40,92 @@ using namespace openshiina::scripting;
 
 namespace {
 
-std::string Utf8(const std::string& sjis) { return Text::Cp932ToUtf8(sjis); }
+std::string Utf8(const std::string& raw) { return Text::ToUtf8(raw); }
+
+Text::Encoding DetectGameEncoding(game::GameData& data)
+{
+    Text::Encoding hint = Text::Encoding::Auto;
+    const std::string& folder = data.Folder();
+    for (const auto& name : Files::FileNames(folder))
+    {
+        std::string folded = Text::FoldCase(name);
+        if (folded.size() > 10 && folded.compare(folded.size() - 10, 10, ".LE.CONFIG") == 0)
+        {
+            Bytes b;
+            if (Files::ReadAll(Files::Combine(folder, name), b))
+            {
+                std::string s(reinterpret_cast<const char*>(b.data()), b.size());
+                if (s.find("950") != std::string::npos || s.find("zh-TW") != std::string::npos || s.find("zh-HK") != std::string::npos)
+                    hint = Text::Encoding::Big5;
+                else if (s.find("936") != std::string::npos || s.find("zh-CN") != std::string::npos)
+                    hint = Text::Encoding::Gbk;
+                else if (s.find("932") != std::string::npos || s.find("ja-JP") != std::string::npos)
+                    hint = Text::Encoding::Cp932;
+            }
+        }
+        else if (folded == "SYS.INI")
+        {
+            Bytes b;
+            if (Files::ReadAll(Files::Combine(folder, name), b))
+            {
+                std::string s(reinterpret_cast<const char*>(b.data()), b.size());
+                if (s.find("-GB5") != std::string::npos || s.find("Big5") != std::string::npos || s.find("BIG5") != std::string::npos)
+                    hint = Text::Encoding::Big5;
+            }
+        }
+    }
+
+    // Check RIO.INI header bytes ([椎名里緒 / [椎名里绪 in Shift-JIS, Big5, GBK)
+    if (hint == Text::Encoding::Auto)
+    {
+        if (auto ini = data.LooseFile("RIO.INI"))
+        {
+            Bytes b;
+            if (Files::ReadAll(*ini, b))
+            {
+                std::string_view sv(reinterpret_cast<const char*>(b.data()), std::min<size_t>(b.size(), 256));
+                if (sv.find("\x92\xC5\x96\xBC\x97\xA2\x8F\x8F") != std::string_view::npos)
+                    hint = Text::Encoding::Cp932;
+                else if (sv.find("\xB4\xD5\xA6\x57") != std::string_view::npos)
+                    hint = Text::Encoding::Big5;
+                else if (sv.find("\xD7\xB5\xC3\xFB") != std::string_view::npos)
+                    hint = Text::Encoding::Gbk;
+            }
+        }
+    }
+
+    // Sample up to 24 KiB of scenario .TXT files (preferring PK02 overlay .TXT files when present).
+    std::vector<Bytes> buffers;
+    std::vector<std::string_view> samples;
+    size_t sampledBytes = 0;
+    auto sampleFile = [&](const std::string& name, bool fromOverlay) {
+        if (sampledBytes >= 24576 || buffers.size() >= 8)
+            return;
+        Bytes b;
+        bool ok = fromOverlay ? data.ReadOverlayFile(name, b) : data.Read(name, b);
+        if (!ok || b.empty())
+            return;
+        size_t take = std::min<size_t>(b.size(), std::min<size_t>(4096, 24576 - sampledBytes));
+        b.resize(take);
+        buffers.push_back(std::move(b));
+        samples.emplace_back(reinterpret_cast<const char*>(buffers.back().data()), buffers.back().size());
+        sampledBytes += take;
+    };
+
+    auto ovTxts = data.OverlayFiles(".TXT");
+    if (!ovTxts.empty())
+    {
+        for (const auto& name : ovTxts)
+            sampleFile(name, true);
+    }
+    else
+    {
+        for (const auto& name : data.Names(".TXT"))
+            sampleFile(name, false);
+    }
+
+    return Text::DetectEncodingFromSamples(samples, hint);
+}
 
 std::string Slashes(std::string name)
 {
@@ -81,7 +167,7 @@ public:
 
     int CreateFont(const ScnFontRequest& r) override
     {
-        std::string face = Text::Cp932ToUtf8(r.Face);
+        std::string face = Utf8(r.Face);
         os_font_request request{r.Height, r.Width, r.Escapement, r.Orientation, r.Weight, r.Italic, r.Underline, r.StrikeOut, r.CharSet,
                                 r.Quality, r.PitchAndFamily, face.c_str()};
         return m_callbacks.font_create(m_callbacks.user, &request);
@@ -223,6 +309,20 @@ public:
         return path && Files::ReadAll(*path, data);
     }
 
+    std::unique_ptr<ArcView> OpenLooseView(const std::string& name) override
+    {
+        if (auto other = Translated(name))
+        {
+            if (other->empty() || !Files::IsFile(*other))
+                return nullptr;
+            try { return std::make_unique<ArcView>(*other); } catch (...) { return nullptr; }
+        }
+        auto path = m_data.LooseFile(Utf8(name));
+        if (!path || !Files::IsFile(*path))
+            return nullptr;
+        try { return std::make_unique<ArcView>(*path); } catch (...) { return nullptr; }
+    }
+
     // The size from the file system: the install checks ask for the archives' (gigabytes)
     std::optional<int64_t> LooseFileSize(const std::string& name) override
     {
@@ -230,9 +330,7 @@ public:
         {
             if (other->empty())
                 return std::nullopt;
-            std::error_code error;
-            auto size = std::filesystem::file_size(Files::ToPath(*other), error);
-            return error ? std::nullopt : std::optional<int64_t>(int64_t(size));
+            return Files::FileSize(*other);
         }
         Bytes bytes;
         if (Text::EqualsIgnoreCase(Utf8(name), "RIO.INI"))
@@ -240,9 +338,7 @@ public:
         auto path = m_data.LooseFile(Utf8(name));
         if (!path)
             return std::nullopt;
-        std::error_code error;
-        auto size = std::filesystem::file_size(Files::ToPath(*path), error);
-        return error ? std::nullopt : std::optional<int64_t>(int64_t(size));
+        return Files::FileSize(*path);
     }
 
     uint32_t Milliseconds() override { return Clock; }
@@ -264,17 +360,16 @@ public:
 
     void WriteSaveFile(const std::string& name, const Bytes& bytes) override
     {
-        if (std::FILE* f = Files::Open(SavePath(name), "wb"))
-        {
-            std::fwrite(bytes.data(), 1, bytes.size(), f);
-            std::fclose(f);
-        }
+        Files::WriteAll(SavePath(name), bytes.data(), bytes.size());
+        if (m_callbacks.on_save_write)
+            m_callbacks.on_save_write(m_callbacks.user, Files::FileName(Utf8(name)).c_str(), 1, int32_t(bytes.size()));
     }
 
     void DeleteSaveFile(const std::string& name) override
     {
-        std::error_code error;
-        std::filesystem::remove(Files::ToPath(SavePath(name)), error);
+        Files::Remove(SavePath(name));
+        if (m_callbacks.on_save_write)
+            m_callbacks.on_save_write(m_callbacks.user, Files::FileName(Utf8(name)).c_str(), 2, 0);
     }
 
     bool MoveSaveFile(const std::string& from, const std::string& to) override
@@ -282,9 +377,10 @@ public:
         std::string source = SavePath(from), target = SavePath(to);
         if (!Files::IsFile(source) || Files::IsFile(target))
             return false;
-        std::error_code error;
-        std::filesystem::rename(Files::ToPath(source), Files::ToPath(target), error);
-        return !error;
+        bool ok = Files::Rename(source, target);
+        if (ok && m_callbacks.on_save_write)
+            m_callbacks.on_save_write(m_callbacks.user, Files::FileName(Utf8(to)).c_str(), 3, 0);
+        return ok;
     }
 
     int MessageBox(const std::string& text, const std::string& caption, int type) override
@@ -293,6 +389,16 @@ public:
         if (m_callbacks.message_box)
             return m_callbacks.message_box(m_callbacks.user, Utf8(text).c_str(), Utf8(caption).c_str(), type);
         return (type & 0xF) == 4 || (type & 0xF) == 3 ? 6 : 1;    // yes / OK
+    }
+
+    std::optional<std::string> EditBox(const std::string& initialText, int x, int y, int w, int h) override
+    {
+        if (!m_callbacks.edit_box)
+            return std::nullopt;
+        char buf[1024] = {};
+        if (m_callbacks.edit_box(m_callbacks.user, Utf8(initialText).c_str(), x, y, w, h, buf, int32_t(sizeof(buf))) != 0)
+            return Text::FromUtf8(buf);
+        return std::nullopt;
     }
 
     // The player's fonts when it gives them; else GDI's on Windows, none elsewhere
@@ -393,6 +499,7 @@ struct os_engine
     std::unique_ptr<EngineHost> Host;
     std::unique_ptr<ScnVm> Vm;
     std::string Error;
+    Text::Encoding ResolvedEncoding = Text::Encoding::Cp932;
     bool Failed = false;
     bool Started = false;
 };
@@ -425,8 +532,14 @@ os_engine* os_create(int32_t version, const os_callbacks* callbacks, const char*
         }
         auto archive = game::GameData::FindArchive(game_folder);
         auto scheme = archive ? archives::FormatManager::Instance()->SchemeForArchive(*archive) : nullptr;
-        // An .exe GameMap does not know (renamed, another version): the scheme that decodes the
-        // archives' files, the first when several do (they differ only where those files do not reach)
+        // Validate any FormatManager match against actual archive decryption: localized/recompiled builds
+        // can reuse an upstream executable name with a different key, HelperKey, or ExtraCrypt.
+        if (scheme && !archives::PeSchemeRecovery::ValidateScheme(game_folder, scheme))
+            scheme = nullptr;
+        // Generic PE scheme recovery (.riox + key/image/HelperKey/YPK1 ExtraCrypt extraction).
+        if (!scheme)
+            scheme = archives::PeSchemeRecovery::FromFolder(game_folder);
+        // Fallback: try every known scheme in Formats.Json against sampled archive entries.
         if (!scheme)
             for (const auto& candidate : game::SchemeDetector::Detect(game_folder))
             {
@@ -439,9 +552,15 @@ os_engine* os_create(int32_t version, const os_callbacks* callbacks, const char*
 
         auto engine = std::make_unique<os_engine>();
         engine->Data = game::GameData::Open(game_folder, scheme);
+        engine->ResolvedEncoding = DetectGameEncoding(*engine->Data);
+        Text::SetActiveEncoding(engine->ResolvedEncoding);
         engine->Setup = game::GameSetup::Read(*engine->Data, saves_root);
         engine->Host = std::make_unique<EngineHost>(*engine->Data, engine->Setup.SaveFolder, copied);
         engine->Vm = engine->Setup.CreateVm(*engine->Host, data_folder);
+#ifdef __EMSCRIPTEN__
+        engine->Vm->LoadInBackground = false;
+        engine->Vm->ReadAhead = false;
+#endif
         EngineHost* host = engine->Host.get();
         engine->Vm->ScriptErrorPassed = [host](const std::string& message) { host->Log("[script error passed] " + message); };
         std::lock_guard lock(s_engines);
@@ -642,6 +761,15 @@ int32_t os_set(os_engine* engine, const char* setting, const char* value)
         engine->Vm->ReadAhead = on;
         return 1;
     }
+    if (name == "text_encoding")
+    {
+        Text::Encoding enc = Text::ParseEncoding(value);
+        if (enc == Text::Encoding::Auto)
+            enc = DetectGameEncoding(*engine->Data);
+        engine->ResolvedEncoding = enc;
+        Text::SetActiveEncoding(enc);
+        return 1;
+    }
     return 0;
 }
 
@@ -656,6 +784,8 @@ int32_t os_report(os_engine* engine, const char* what, char* buffer, int32_t siz
         text = engine->Setup.Game;
     else if (name == "engine")
         text = engine->Setup.Version;
+    else if (name == "text_encoding")
+        text = Text::EncodingName(engine->ResolvedEncoding);
     else
         return -1;
     CopyText(text, buffer, size);

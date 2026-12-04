@@ -7,9 +7,11 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
+#include "io/ArcView.h"
 #include "io/Binary.h"
 
 namespace openshiina::formats {
@@ -67,7 +69,7 @@ public:
     /// The inverse DCT of the C# player (doubles, its results to the bit), or a fast one in fixed
     /// point (within IEEE 1180, a pixel off by one here and there): the Switch takes the fast one,
     /// its cores being too slow for a 1280 x 720 movie at 30 frames a second with the other.
-#ifdef __SWITCH__
+#if defined(__SWITCH__) || defined(__EMSCRIPTEN__)
     static inline bool ExactIdct = false;
 #else
     static inline bool ExactIdct = true;
@@ -77,6 +79,11 @@ public:
     explicit Mpeg1Video(const Bytes& stream);
     /// The video stream of a system stream (taken from it).
     explicit Mpeg1Video(MpegSystemStream&& system);
+    /// Streams an MPEG-1/2 program stream or raw video stream via bounded ArcView reads (<=64 KiB).
+    Mpeg1Video(std::unique_ptr<ArcView> view, std::function<void(const uint8_t*, size_t)> onAudio = nullptr);
+    ~Mpeg1Video() override;
+
+    bool HasAudio() const;
 
     int Width() const override { return m_width; }
     int Height() const override { return m_height; }
@@ -89,8 +96,11 @@ public:
 
 private:
     friend class SliceDecoder;
+    class StreamPump;
 
     Mpeg1Video(Bytes data, int length);
+    void EnsureBuffered(int minBytesAhead);
+    void CompactBuffer();
     int Peek(int count) const;
     int Read(int count);
     bool ReadBit() { return Read(1) != 0; }
@@ -100,6 +110,7 @@ private:
     const MpegFrame* DecodePicture();
 
     Bytes m_data;
+    std::unique_ptr<StreamPump> m_pump;
     int m_bit = 0, m_end = 0;
     int m_width = 0, m_height = 0;
     double m_frameRate = 30;

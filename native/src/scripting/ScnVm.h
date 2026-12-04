@@ -765,6 +765,7 @@ private:
         uint32_t Start = 0, PausedAt = 0;
         /// The movie's sound (its MPEG audio stream; empty when it has none) and its music stream while it plays.
         openshiina::Bytes Wave;
+        std::shared_ptr<StreamingAudioBuffer> StreamAudio;
         int Sound = 0;
         /// The other player: where op_05D4 draws (surface, x, y), the latest frame, and v2.49's surface of op_05C9.
         bool Target = false;

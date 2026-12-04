@@ -1,0 +1,32 @@
+# Retrom OpenShiina Browser Core (`openshiina-host-v1`)
+
+This fork adapts [kagaminehaku/OpenShiina](https://github.com/kagaminehaku/OpenShiina) (`v0.9.1.1`) for Retrom's browser runtime (`retrom-runtime`, adapter `openshiina-web`, ABI `openshiina-host-v1`).
+
+## Architecture
+
+- **Engine core**: Upstream C++20 `native/` (`openshiina_core` + `openshiina_audio` + `openshiina_engine_static`) compiled to WebAssembly with Emscripten `6.0.9` (`-fwasm-exceptions -sUSE_FREETYPE=1`), embedding `Formats.Json` and `ScnOps/*.tsv` (`miniz`-compressed).
+- **Generic engine & localization compatibility**:
+  - Generic PE executable scheme recovery (`.riox` static unpacking, `CryptKey`, `ShiinaImage`, `Region`, `HelperKey`, and `YPK1` `ExtraCrypt` plugins executed on the ported C++20 `X86Cpu` interpreter).
+  - Generic `PK02` + Zstandard overlay container support (`native/src/archives/Pk02Archive.cpp`) mounted ahead of `.WAR` archives based solely on the 4-byte `"PK02"` magic signature.
+  - Generic multi-encoding text support (`auto`, `cp932`, `gbk`, `big5`, `utf8`) with metadata + statistical auto-detection and FreeType Pan-CJK glyph rendering (`font.ttf`, Noto Sans SC OFL).
+  - Bounded `<= 64 KiB` on-demand range reads over a SharedArrayBuffer + LRU chunk cache (including streaming MPEG-1 video/audio playback without eager full-file loads).
+  - Isolated in-memory writable save directory (`openshiina-save-files-v1`, strictly deduplicated `slots/` and `global/` namespaces) with self-drawn DOM dialogs mounted inside the player container (zero browser native `alert`/`confirm`/`prompt`).
+
+## Build & Verification
+
+Candidate build (used by Retrom PFB `pfb-core-build CORE=openshiina`):
+
+```bash
+.github/rpg-runtime/build-candidate.sh /tmp/openshiina-candidate
+```
+
+Release check & verification:
+
+```bash
+python3 tools/build_retrom_release.py /tmp/openshiina-release retrom-core-0.9.1.1-r1-rc.1 --check
+python3 tools/build_retrom_release.py /tmp/openshiina-release --verify
+```
+
+## License
+
+OpenShiina is distributed under the **GNU General Public License v3.0 or later** (`LICENSE`). Every release includes its complete corresponding rebuildable source archive (`openshiina-source.tar.gz`) and third-party notices (`THIRD-PARTY-NOTICES.md`, `FONT-OFL.txt`).

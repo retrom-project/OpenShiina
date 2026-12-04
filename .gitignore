@@ -367,3 +367,8 @@ gdi-ellipse-dump.txt.gz
 
 # shared-translations/: folders named after games, some of whose names end with "~"
 !shared-translations/*/
+
+# Retrom browser WASM build & candidate inputs
+/build/
+/dist/
+/platform/retrom/node_modules/

@@ -1,0 +1,141 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {SaveStore, bytesToBase64, saveFormat} from "./save-store.mjs";
+
+test("empty SaveStore has no progress and rejects export", () => {
+  const store = new SaveStore("digest-1", null);
+  assert.deepEqual(store.status(), {progress: false, revision: "0", changed: false});
+  assert.throws(() => store.export(), /OPENSHIINA_NO_SAVE/);
+});
+
+test("global/system writes never mark progress and never duplicate into slots", () => {
+  const store = new SaveStore("digest-1", null);
+  store.markUserInteraction();
+  const res = store.write("ayal_sys.bin", new Uint8Array([1, 2, 3, 4]));
+  assert.equal(res.namespace, "global");
+  assert.equal(res.isSavePoint, false);
+  assert.equal(store.status().progress, false);
+  assert.throws(() => store.export(), /OPENSHIINA_NO_SAVE/);
+});
+
+test("per-slot save creates slots/<rel> without duplicating into global/<rel>", () => {
+  const store = new SaveStore("digest-1", null);
+  store.write("sys.bin", new Uint8Array([10, 20, 30]));
+  store.markUserInteraction();
+  const res = store.write("SAVE001.DAT", new Uint8Array(2048).fill(7));
+  assert.equal(res.namespace, "slots");
+  assert.equal(res.isSavePoint, true);
+  assert.equal(store.status().progress, true);
+  assert.equal(store.status().changed, true);
+
+  const blob = new Blob([new Uint8Array([137, 80, 78, 71])], {type: "image/png"});
+  const exported = store.export(blob);
+  assert.equal(exported.snapshot.format, saveFormat);
+  assert.equal(exported.snapshot.version, 1);
+  assert.equal(exported.snapshot.scope, "digest-1");
+  assert.equal(exported.screenshot, blob);
+  assert.deepEqual(
+    exported.snapshot.files.map(f => f.path),
+    ["global/sys.bin", "slots/save001.dat"],
+  );
+  // Strict dedup: no relative path in both namespaces
+  const rels = exported.snapshot.files.map(f => f.path.slice(f.path.indexOf("/") + 1));
+  assert.equal(new Set(rels).size, rels.length);
+
+  // Subsequent export without a new savePoint returns "UNCHANGED"
+  store.acknowledge(exported.revision);
+  assert.equal(store.status().changed, false);
+  store.write("sys.bin", new Uint8Array([10, 20, 31]));
+  const second = store.export();
+  assert.equal(second.screenshot, "UNCHANGED");
+});
+
+test("monolithic save container distinguishes startup init & tiny read-pointer updates from genuine saves", () => {
+  const store = new SaveStore("digest-2", null);
+  // 1. Cold startup initializes blank monolithic file (before user interaction)
+  const initBytes = new Uint8Array(65536);
+  const r0 = store.write("game_save.bin", initBytes);
+  assert.equal(r0.namespace, "global");
+  assert.equal(r0.isSavePoint, false);
+  assert.equal(store.status().progress, false);
+
+  // 2. User interacts and only read-pointer/settings bytes change (< 512 bytes)
+  store.markUserInteraction();
+  const tinyFlush = initBytes.slice();
+  for (let i = 0; i < 64; i += 1) tinyFlush[i] = i + 1;
+  const r1 = store.write("game_save.bin", tinyFlush);
+  assert.equal(r1.namespace, "global");
+  assert.equal(r1.isSavePoint, false);
+  assert.equal(store.status().progress, false);
+
+  // 3. Player performs a real save (>= 512 bytes written into slot area) -> upgrades cleanly to slots/
+  const saved = tinyFlush.slice();
+  for (let i = 4096; i < 8192; i += 1) saved[i] = (i & 0xff) ^ 0x5a;
+  const r2 = store.write("game_save.bin", saved);
+  assert.equal(r2.namespace, "slots");
+  assert.equal(r2.isSavePoint, true);
+  assert.equal(store.status().progress, true);
+  assert.equal(store.status().changed, true);
+
+  const exported = store.export();
+  assert.deepEqual(
+    exported.snapshot.files.map(f => f.path),
+    ["slots/game_save.bin"],
+  );
+  store.acknowledge(exported.revision);
+  assert.equal(store.status().changed, false);
+
+  // 4. Subsequent tiny read-pointer flush keeps slots/ but does NOT immediately spam changed or savePoint
+  const readPtr = saved.slice();
+  readPtr[16] ^= 1;
+  const r3 = store.write("game_save.bin", readPtr, {now: 1000});
+  assert.equal(r3.namespace, "slots");
+  assert.equal(r3.isSavePoint, false);
+  assert.equal(store.status(1000).changed, false);
+  // After 30s throttle, changed becomes true, and export keeps screenshot "UNCHANGED"
+  assert.equal(store.status(32000).changed, true);
+  assert.equal(store.export().screenshot, "UNCHANGED");
+});
+
+test("restore validates namespaces, strict dedup, and restores files cleanly", () => {
+  const validSnapshot = {
+    format: saveFormat,
+    version: 1,
+    scope: "digest-3",
+    files: [
+      {path: "global/sys.bin", data: bytesToBase64(new Uint8Array([1, 2]))},
+      {path: "slots/save01.dat", data: bytesToBase64(new Uint8Array([3, 4, 5]))},
+    ],
+  };
+  const restored = new SaveStore("digest-3", validSnapshot);
+  assert.equal(restored.status().progress, true);
+  assert.equal(restored.status().changed, false);
+  assert.equal(restored.restoreFiles().length, 2);
+
+  // Duplicate <rel> across global/ and slots/ MUST be rejected!
+  assert.throws(
+    () =>
+      new SaveStore("digest-3", {
+        format: saveFormat,
+        version: 1,
+        scope: "digest-3",
+        files: [
+          {path: "global/dup.bin", data: bytesToBase64(new Uint8Array([1]))},
+          {path: "slots/dup.bin", data: bytesToBase64(new Uint8Array([2]))},
+        ],
+      }),
+    /OPENSHIINA_SAVE_INVALID/,
+  );
+
+  // Unknown namespace MUST be rejected!
+  assert.throws(
+    () =>
+      new SaveStore("digest-3", {
+        format: saveFormat,
+        version: 1,
+        scope: "digest-3",
+        files: [{path: "other/x.bin", data: bytesToBase64(new Uint8Array([1]))}],
+      }),
+    /OPENSHIINA_SAVE_INVALID/,
+  );
+});

@@ -63,13 +63,18 @@ class BackgroundReader
 public:
     explicit BackgroundReader(int threads)
     {
+#ifndef __EMSCRIPTEN__
         for (int k = 0; k < threads; k++)
             m_threads.emplace_back([this] { Work(); });
+#else
+        (void)threads;
+#endif
     }
 
     /// Lets the reads under way end; those not started are dropped.
     ~BackgroundReader()
     {
+#ifndef __EMSCRIPTEN__
         {
             std::lock_guard lock(m_lock);
             m_stopping = true;
@@ -78,6 +83,7 @@ public:
         m_workAdded.notify_all();
         for (auto& t : m_threads)
             t.join();
+#endif
     }
 
     BackgroundReader(const BackgroundReader&) = delete;
@@ -101,6 +107,11 @@ public:
             }
             result->Finish(found, std::move(data));
         };
+#ifdef __EMSCRIPTEN__
+        (void)first;
+        job();
+        return result;
+#else
         {
             std::lock_guard lock(m_lock);
             if (first)
@@ -110,6 +121,7 @@ public:
         }
         m_workAdded.notify_one();
         return result;
+#endif
     }
 
 private:

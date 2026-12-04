@@ -21,6 +21,9 @@ namespace {
 
 int ReadMaxParts()
 {
+#ifdef __EMSCRIPTEN__
+    return 1;
+#else
     if (const char* text = std::getenv("OPENSHIINA_THREADS"))
     {
         int n = std::atoi(text);
@@ -31,6 +34,7 @@ int ReadMaxParts()
     return 3;
 #else
     return int(std::clamp(std::thread::hardware_concurrency(), 1u, 4u));
+#endif
 #endif
 }
 

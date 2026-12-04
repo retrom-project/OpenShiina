@@ -20,6 +20,10 @@
 #include <mutex>
 #include <utility>
 
+#if defined(__EMSCRIPTEN__) && !defined(OPENSHIINA_PORTABLE_MEMORY)
+#define OPENSHIINA_PORTABLE_MEMORY 1
+#endif
+
 namespace openshiina::scripting {
 
 class ScnAddressSpace
@@ -28,7 +32,7 @@ public:
     /// The 4 GB of the 32-bit addresses.
     static constexpr int64_t Size = int64_t(1) << 32;
 
-    /// Reserves the 4 GB; throws std::bad_alloc when they cannot be.
+    /// Reserves the 4 GB (or sets up sparse page directory on Wasm32); throws std::bad_alloc on failure.
     ScnAddressSpace();
     ~ScnAddressSpace();
     /// On the Switch, gets what the mapping needs of the system (this process's own handle,
@@ -39,6 +43,40 @@ public:
     ScnAddressSpace(const ScnAddressSpace&) = delete;
     ScnAddressSpace& operator=(const ScnAddressSpace&) = delete;
 
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    /// The memory of script address `address`, for an access of up to 16 bytes.
+    uint8_t* At(uint32_t address)
+    {
+        const auto& page = m_pages[address >> kPartBits];
+        if (page.Ptr && uint64_t(address) + 16 <= page.End)
+            return page.Ptr + (address & (kPartSize - 1));
+        return EnsureSpan(address, 16);
+    }
+
+    /// How many of the `length` bytes from `address` are one piece of memory: up to the top of the
+    /// 4 GB (at least 1).
+    static int64_t Contiguous(uint32_t address, int64_t length) { return length < Size - address ? length : Size - address; }
+
+    /// The memory of [address, address + length), which must not run past the top of the 4 GB
+    /// (Contiguous).
+    uint8_t* Block(uint32_t address, int64_t length)
+    {
+        int64_t need = length > 0 ? length : 1;
+        const auto& page = m_pages[address >> kPartBits];
+        if (page.Ptr && uint64_t(address) + uint64_t(need) <= page.End)
+            return page.Ptr + (address & (kPartSize - 1));
+        return EnsureSpan(address, need);
+    }
+
+    std::pair<uint8_t*, int64_t> Parts(uint32_t address, int64_t length)
+    {
+        int64_t need = length > 0 ? length : 1;
+        uint8_t* ptr = EnsureSpan(address, need);
+        return {ptr, need};
+    }
+
+    uint8_t* Base() const { return nullptr; }
+#else
     /// The memory of script address `address`, for an access of up to 16 bytes.
     uint8_t* At(uint32_t address)
     {
@@ -71,6 +109,7 @@ public:
 
     /// The memory of address 0 (and the 4 GB from it).
     uint8_t* Base() const { return m_base; }
+#endif
 
     /// Called before whole parts go back ([from, from + bytes), still there): a device that mapped
     /// them lets them go first.
@@ -90,6 +129,22 @@ private:
     /// Past the 4 GB, for an access of a few bytes at the top: part kParts, there from the start.
     static constexpr int64_t kGuard = 1 << 16;
 
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    struct PageEntry
+    {
+        uint8_t* Ptr = nullptr;
+        uint64_t End = 0;
+        uint8_t* Owner = nullptr;
+        int OwnerPage = -1;
+        int SpanPages = 0;
+    };
+
+    uint8_t* EnsureSpan(uint32_t address, int64_t length);
+
+    PageEntry m_pages[kParts] = {};
+    std::atomic<int> m_committedParts{0};
+    std::mutex m_commitLock;
+#else
     void CommitParts(uint32_t address, int64_t length);
     void CommitPart(int part);
     void ReleasePart(int part);
@@ -103,6 +158,7 @@ private:
     void* m_reservation = nullptr;
     // The heap memory mapped at each part, and at the guard
     void* m_source[kParts + 1] = {};
+#endif
 #endif
 };
 

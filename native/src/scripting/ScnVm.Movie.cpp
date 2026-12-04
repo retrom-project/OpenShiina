@@ -86,11 +86,40 @@ bool ScnVm::OpenMovieFile(Movie& movie, const std::string& name)
         }
         last = now;
     };
+    MovieSoundStop(movie);
+    movie.StreamAudio.reset();
+    movie.Wave.clear();
+    // Streaming path for loose MPEG-1 PS / raw MPEG-1 video files (bounded <=64 KiB reads, no full-file load).
+    if (auto view = m_host.OpenLooseView(name))
+    {
+        uint8_t head[4] = {};
+        if (view->Read(0, head, 4) == 4 && head[0] == 0 && head[1] == 0 && head[2] == 1 && (head[3] == 0xBA || head[3] == 0xB3))
+        {
+            try
+            {
+                auto pipe = Music() != nullptr ? std::make_shared<StreamingAudioBuffer>() : nullptr;
+                auto onAudio = pipe ? std::function<void(const uint8_t*, size_t)>([pipe](const uint8_t* p, size_t n) { pipe->Push(p, n); }) : nullptr;
+                auto mpeg = std::make_unique<formats::Mpeg1Video>(std::move(view), std::move(onAudio));
+                if (pipe && mpeg->HasAudio())
+                    movie.StreamAudio = std::move(pipe);
+                movie.Video = std::make_unique<formats::MovieAhead>(std::move(mpeg));
+                movie.Width = movie.Video->Width();
+                movie.Height = movie.Video->Height();
+                movie.State = 1;
+                return true;
+            }
+            catch (const InvalidDataError&)
+            {
+                movie.Video.reset();
+                movie.StreamAudio.reset();
+                return false;
+            }
+        }
+    }
     openshiina::Bytes data;
     if (!m_host.ReadLooseFile(name, data) && !ReadScriptFile(name, data))
         return false;
     step("read");
-    MovieSoundStop(movie);
     try
     {
         if (formats::AsfFile::IsAsf(data))
@@ -143,6 +172,8 @@ bool ScnVm::RunMovie(Movie& movie)
     uint32_t now = Clock();
     if (movie.State == 1)
     {
+        if (movie.StreamAudio)
+            movie.StreamAudio->Reset();
         movie.Video->Rewind();
         movie.Decoded = 0;
         movie.Start = now;
@@ -163,7 +194,19 @@ void ScnVm::MovieSoundStart(Movie& movie, int64_t milliseconds)
 {
     MovieSoundStop(movie);
     IScnMusic* music = Music();
-    if (movie.Wave.empty() || music == nullptr)
+    if (music == nullptr)
+        return;
+    if (movie.StreamAudio)
+    {
+        movie.Sound = music->OpenStream(movie.StreamAudio);
+        if (movie.Sound != 0)
+        {
+            music->SetVolume(movie.Sound, MusicVolume(movie.Volume));
+            music->Play(movie.Sound, false);
+        }
+        return;
+    }
+    if (movie.Wave.empty())
         return;
     if (milliseconds <= 0)
         movie.Sound = music->Open(movie.Wave);
@@ -264,6 +307,8 @@ void ScnVm::UpdateMovie(Movie& movie)
         if (movie.Loop != 0)
         {
             movie.LoopCount++;
+            if (movie.StreamAudio)
+                movie.StreamAudio->Reset();
             video.Rewind();
             movie.Decoded = 0;
             movie.Start = now;
@@ -271,6 +316,8 @@ void ScnVm::UpdateMovie(Movie& movie)
         }
         else
         {
+            if (movie.StreamAudio)
+                movie.StreamAudio->MarkEof();
             movie.State = 1;
             MovieSoundStop(movie);
         }

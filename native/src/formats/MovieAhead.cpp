@@ -24,11 +24,14 @@ void MovieAhead::Start()
     m_holding = m_ended = m_stopping = false;
     m_taken = nullptr;
     m_pictureMade = false;
+#ifndef __EMSCRIPTEN__
     m_thread = std::thread([this] { Run(); });
+#endif
 }
 
 void MovieAhead::Stop()
 {
+#ifndef __EMSCRIPTEN__
     {
         std::lock_guard lock(m_mutex);
         m_stopping = true;
@@ -36,6 +39,7 @@ void MovieAhead::Stop()
     m_changed.notify_all();
     if (m_thread.joinable())
         m_thread.join();
+#endif
 }
 
 void MovieAhead::Rewind()
@@ -127,6 +131,32 @@ const Bytes& MovieAhead::Picture()
 
 const MpegFrame* MovieAhead::Next()
 {
+#ifdef __EMSCRIPTEN__
+    m_taken = nullptr;
+    m_pictureMade = false;
+    if (m_ended)
+        return nullptr;
+    auto start = std::chrono::steady_clock::now();
+    const MpegFrame* frame = nullptr;
+    try
+    {
+        frame = m_video->Next();
+    }
+    catch (const std::exception&)
+    {
+        frame = nullptr;
+    }
+    auto decoded = std::chrono::steady_clock::now();
+    m_decodingNs += std::chrono::duration_cast<std::chrono::nanoseconds>(decoded - start).count();
+    if (!frame)
+    {
+        m_ended = true;
+        return nullptr;
+    }
+    m_decoded++;
+    m_taken = frame;
+    return m_taken;
+#else
     std::unique_lock lock(m_mutex);
     const int slots = int(m_frames.size());
     if (m_holding)
@@ -145,6 +175,7 @@ const MpegFrame* MovieAhead::Next()
     m_ready--;
     m_holding = true;
     return m_taken;
+#endif
 }
 
 } // namespace openshiina::formats

@@ -1,0 +1,322 @@
+// OpenShiina SaveStore for Retrom openshiina-save-files-v1 (GPL-3.0-or-later).
+// Strictly enforces:
+//   - Isolated writable save directory (empty when restore === null; never reads game ZIP saves).
+//   - Two namespaces only: "slots/<rel>" (progress) and "global/<rel>" (system/settings).
+//   - Zero duplicate <rel> across "slots/" and "global/" simultaneously.
+//   - Generic classification of genuine player saves vs startup/settings/read-pointer flushes
+//     (zero per-game whitelists or hardcoded game names).
+
+export const saveFormat = "openshiina-save-files";
+export const maximumEncodedBytes = 128 * 1024 * 1024;
+export const maximumDecodedBytes = 64 * 1024 * 1024;
+export const maximumFileCount = 10000;
+export const systemSyncDelayMs = 30_000;
+export const monolithicSubstantialDiffBytes = 512;
+
+const globalOnlyPattern =
+  /(?:^|[_-])(?:sys|system|config|cfg|env|setting|settings|global|flag|flags|read|kidoku|log|backlog|trophy|cg|scene|music|album|voice|common|option|options)(?:[_-]|\.)|^(?:sys|system|config|cfg|env|global|common|rio)\./i;
+
+const explicitSlotPattern =
+  /(?:^|[_-])(?:qsave|quick|auto)[_-]?\d*\.(?:dat|sav|bin|save|qsv|s\d+)$|(?:^|[_-])(?:save|slot|data)[_-]?\d+\.(?:dat|sav|bin|save|qsv)$|\d{1,4}\.(?:dat|sav|bin|save|qsv)$/i;
+
+export function bytesToBase64(bytes) {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+export function base64ToBytes(encoded) {
+  if (typeof encoded !== "string" || (encoded.length & 3) !== 0) {
+    throw new Error("OPENSHIINA_SAVE_INVALID");
+  }
+  const binary = atob(encoded);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  if (bytesToBase64(out) !== encoded) {
+    throw new Error("OPENSHIINA_SAVE_INVALID");
+  }
+  return out;
+}
+
+export function normalizeRelativePath(raw) {
+  if (typeof raw !== "string" || !raw || raw.length > 4096) {
+    throw new Error("OPENSHIINA_SAVE_PATH_INVALID");
+  }
+  let cleaned = raw.replace(/\\/g, "/");
+  while (cleaned.startsWith("/")) cleaned = cleaned.slice(1);
+  if (!cleaned || /[:\x00-\x1f]/.test(cleaned)) {
+    throw new Error("OPENSHIINA_SAVE_PATH_INVALID");
+  }
+  const parts = cleaned.split("/");
+  if (parts.some(p => !p || p === "." || p === "..")) {
+    throw new Error("OPENSHIINA_SAVE_PATH_INVALID");
+  }
+  return parts.join("/").toLowerCase();
+}
+
+export function splitNamespacedPath(fullPath) {
+  if (typeof fullPath !== "string" || !fullPath) {
+    throw new Error("OPENSHIINA_SAVE_INVALID");
+  }
+  const slash = fullPath.indexOf("/");
+  if (slash <= 0) {
+    throw new Error("OPENSHIINA_SAVE_INVALID");
+  }
+  const namespace = fullPath.slice(0, slash);
+  const relative = normalizeRelativePath(fullPath.slice(slash + 1));
+  if (namespace !== "slots" && namespace !== "global") {
+    throw new Error("OPENSHIINA_SAVE_INVALID");
+  }
+  return {namespace, relative};
+}
+
+export function countDiffBytes(prev, next) {
+  if (!prev) return next.length;
+  const minLen = Math.min(prev.length, next.length);
+  let diff = Math.abs(prev.length - next.length);
+  for (let i = 0; i < minLen; i += 1) {
+    if (prev[i] !== next[i]) diff += 1;
+  }
+  return diff;
+}
+
+export function countNonZeroBytes(bytes, limit = 64) {
+  let n = 0;
+  for (let i = 0; i < bytes.length; i += 1) {
+    if (bytes[i] !== 0) {
+      n += 1;
+      if (n >= limit) return n;
+    }
+  }
+  return n;
+}
+
+export function isGlobalOnlyFilename(rel) {
+  const leaf = rel.includes("/") ? rel.slice(rel.lastIndexOf("/") + 1) : rel;
+  return globalOnlyPattern.test(leaf);
+}
+
+export function isExplicitSlotFilename(rel) {
+  const leaf = rel.includes("/") ? rel.slice(rel.lastIndexOf("/") + 1) : rel;
+  if (globalOnlyPattern.test(leaf)) return false;
+  return explicitSlotPattern.test(leaf);
+}
+
+export class SaveStore {
+  constructor(scope, snapshot = null) {
+    this.scope = scope;
+    // Map<relativePath, { namespace: "slots" | "global", bytes: Uint8Array, encoded: string | null }>
+    // Storing strictly by relativePath structurally guarantees no <rel> can exist in both namespaces.
+    this.entries = new Map();
+    this.revision = 0;
+    this.acknowledged = 0;
+    this.savePoint = 0;
+    this.acknowledgedSavePoint = 0;
+    this.capturedSavePoint = 0;
+    this.changedAt = 0;
+    this.hasUserInteraction = false;
+
+    if (!snapshot) return;
+    if (
+      typeof snapshot !== "object" ||
+      snapshot.format !== saveFormat ||
+      snapshot.version !== 1 ||
+      snapshot.scope !== scope ||
+      !Array.isArray(snapshot.files) ||
+      snapshot.files.length === 0 ||
+      snapshot.files.length > maximumFileCount
+    ) {
+      throw new Error("OPENSHIINA_SAVE_INVALID");
+    }
+    let previousPath = "";
+    for (const entry of snapshot.files) {
+      if (!entry || typeof entry.path !== "string" || typeof entry.data !== "string") {
+        throw new Error("OPENSHIINA_SAVE_INVALID");
+      }
+      if (entry.path <= previousPath) {
+        throw new Error("OPENSHIINA_SAVE_INVALID");
+      }
+      previousPath = entry.path;
+      const {namespace, relative} = splitNamespacedPath(entry.path);
+      if (this.entries.has(relative)) {
+        throw new Error("OPENSHIINA_SAVE_INVALID");
+      }
+      const bytes = base64ToBytes(entry.data);
+      this.entries.set(relative, {namespace, bytes, encoded: entry.data});
+    }
+    this.checkLimits();
+  }
+
+  markUserInteraction() {
+    this.hasUserInteraction = true;
+  }
+
+  checkLimits() {
+    let decoded = 0;
+    for (const item of this.entries.values()) {
+      decoded += item.bytes.length;
+    }
+    if (this.entries.size > maximumFileCount || decoded > maximumDecodedBytes) {
+      throw new Error("OPENSHIINA_SAVE_LIMIT");
+    }
+  }
+
+  restoreFiles() {
+    const out = [];
+    for (const [relative, item] of this.entries) {
+      out.push({path: relative, bytes: item.bytes, namespace: item.namespace});
+    }
+    return out;
+  }
+
+  /**
+   * Records a write to a save file under the isolated save directory.
+   * Returns { changed: boolean, isSavePoint: boolean, namespace: "slots" | "global" }.
+   */
+  write(rawPath, bytes, options = {}) {
+    const relative = normalizeRelativePath(rawPath);
+    const now = options.now ?? Date.now();
+    const userInteracted = options.userInteracted ?? this.hasUserInteraction;
+    const copy = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes);
+
+    const existing = this.entries.get(relative);
+    const diff = countDiffBytes(existing?.bytes || null, copy);
+    if (existing && diff === 0) {
+      return {changed: false, isSavePoint: false, namespace: existing.namespace};
+    }
+
+    let namespace = existing?.namespace || "global";
+    let isSavePoint = false;
+
+    if (copy.length > 0) {
+      if (isExplicitSlotFilename(relative)) {
+        namespace = "slots";
+        isSavePoint = userInteracted || Boolean(existing);
+      } else if (!isGlobalOnlyFilename(relative)) {
+        // Monolithic or unnamed save container (e.g. *_save.bin / savedata.dat):
+        // - Startup empty/zero-filled initialization stays in "global" (no false progress).
+        // - Post-interaction non-blank creation OR substantial payload write (>= 512 bytes changed
+        //   with real non-zero payload) upgrades to "slots" and marks a genuine player savePoint.
+        // - Small post-interaction flushes (< 512 bytes: read pointers / volume / settings)
+        //   preserve existing namespace without bumping savePoint!
+        const hasRealPayload = countNonZeroBytes(copy, 32) >= 32;
+        if (userInteracted && hasRealPayload && (!existing || diff >= monolithicSubstantialDiffBytes)) {
+          namespace = "slots";
+          isSavePoint = true;
+        }
+      }
+    }
+
+    const prevEntry = existing;
+    this.entries.set(relative, {namespace, bytes: copy, encoded: null});
+    try {
+      this.checkLimits();
+    } catch (error) {
+      if (prevEntry) this.entries.set(relative, prevEntry);
+      else this.entries.delete(relative);
+      throw error;
+    }
+
+    this.revision += 1;
+    if (!this.changedAt) {
+      this.changedAt = now;
+    }
+    if (isSavePoint) {
+      this.savePoint += 1;
+    }
+    return {changed: true, isSavePoint, namespace};
+  }
+
+  remove(rawPath, options = {}) {
+    const relative = normalizeRelativePath(rawPath);
+    const now = options.now ?? Date.now();
+    if (!this.entries.delete(relative)) return false;
+    this.revision += 1;
+    if (!this.changedAt) {
+      this.changedAt = now;
+    }
+    return true;
+  }
+
+  hasProgress() {
+    for (const item of this.entries.values()) {
+      if (item.namespace === "slots" && item.bytes.length > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  status(now = Date.now(), immediate = false) {
+    const progress = this.hasProgress();
+    const dirty = this.revision !== this.acknowledged;
+    const hasNewSavePoint = this.savePoint !== this.acknowledgedSavePoint;
+    const systemReady = this.changedAt > 0 && now - this.changedAt >= systemSyncDelayMs;
+    return {
+      progress,
+      revision: String(this.revision),
+      changed: progress && dirty && (immediate || hasNewSavePoint || systemReady),
+    };
+  }
+
+  acknowledge(revision) {
+    if (String(this.revision) === String(revision)) {
+      this.acknowledged = this.revision;
+      this.acknowledgedSavePoint = this.savePoint;
+      this.changedAt = 0;
+    }
+  }
+
+  hasUnexportedSavePoint() {
+    return this.savePoint !== this.capturedSavePoint;
+  }
+
+  export(screenshotBlob = null) {
+    if (!this.hasProgress()) {
+      throw new Error("OPENSHIINA_NO_SAVE");
+    }
+    const files = [];
+    for (const [relative, item] of this.entries) {
+      if (item.encoded === null) {
+        item.encoded = bytesToBase64(item.bytes);
+      }
+      files.push({
+        path: `${item.namespace}/${relative}`,
+        data: item.encoded,
+      });
+    }
+    files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+
+    const snapshot = {
+      format: saveFormat,
+      version: 1,
+      scope: this.scope,
+      files,
+    };
+    const encodedSize = JSON.stringify(snapshot).length;
+    if (encodedSize > maximumEncodedBytes) {
+      throw new Error("OPENSHIINA_SAVE_LIMIT");
+    }
+
+    const isNewSavePoint = this.savePoint !== this.capturedSavePoint;
+    this.capturedSavePoint = this.savePoint;
+
+    if (!isNewSavePoint) {
+      return {
+        snapshot,
+        revision: String(this.revision),
+        screenshot: "UNCHANGED",
+      };
+    }
+    return {
+      snapshot,
+      revision: String(this.revision),
+      ...(screenshotBlob ? {screenshot: screenshotBlob} : {}),
+    };
+  }
+}

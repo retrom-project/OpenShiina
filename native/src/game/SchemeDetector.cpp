@@ -96,10 +96,8 @@ std::vector<SchemeDetector::Candidate> SchemeDetector::Detect(const std::string&
         if (!Text::EqualsIgnoreCase(Files::Extension(name), ".war"))
             continue;
         std::string path = Files::Combine(folder, name);
-        std::error_code error;
-        auto length = std::filesystem::file_size(Files::ToPath(path), error);
-        if (!error)
-            sized.emplace_back(int64_t(length), path);
+        if (auto length = Files::FileSize(path))
+            sized.emplace_back(*length, path);
     }
     std::stable_sort(sized.begin(), sized.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     std::vector<std::string> paths;

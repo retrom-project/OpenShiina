@@ -16,6 +16,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "archives/Pk02Archive.h"
 #include "archives/WarcOpener.h"
 #include "io/Binary.h"
 
@@ -65,6 +66,12 @@ public:
     /// Full path of a loose file of the game folder, or none.
     std::optional<std::string> LooseFile(const std::string& path);
 
+    /// Names of files inside mounted PK02 overlays matching an extension (e.g. ".ttf").
+    std::vector<std::string> OverlayFiles(const std::string& extension) const;
+
+    /// Reads an exact file name (case-insensitive) from mounted PK02 overlays.
+    bool ReadOverlayFile(const std::string& name, Bytes& data);
+
 private:
     struct Candidate
     {
@@ -72,13 +79,23 @@ private:
         const archives::Entry* Entry;
     };
 
+    struct OverlayCandidate
+    {
+        archives::Pk02Archive* Archive;
+        const archives::Pk02Entry* Entry;
+    };
+
     GameData(std::string folder, std::string schemeName) : m_folder(std::move(folder)), m_schemeName(std::move(schemeName)) {}
+    std::optional<OverlayCandidate> FindOverlay(const std::string& path, std::initializer_list<const char*> extensions) const;
     std::optional<Candidate> Find(const std::string& path, std::initializer_list<const char*> extensions);
     template <typename F> std::optional<Candidate> Pick(const std::vector<Candidate>& list, F match);
     std::optional<std::string> ResolveListed(const std::string& path);
 
     std::string m_folder, m_schemeName;
     std::vector<std::unique_ptr<archives::WarcArchive>> m_archives;
+    std::vector<std::unique_ptr<archives::Pk02Archive>> m_overlays;
+    std::unordered_map<std::string, std::vector<OverlayCandidate>> m_overlayByStem;
+    std::unordered_map<std::string, OverlayCandidate> m_overlayByName;
     // Entries by their stem (folded), the stems in the order first met
     std::unordered_map<std::string, std::vector<Candidate>> m_byStem;
     std::vector<std::string> m_stems;

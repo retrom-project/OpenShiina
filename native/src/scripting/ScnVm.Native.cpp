@@ -6,6 +6,7 @@
 // gives. The C# player translates the others to .NET or interprets them; here the x86 interpreter
 // is not ported yet, so a routine without a C++ version stops the game with a script error.
 #include "scripting/ScnVm.h"
+#include "scripting/X86Cpu.h"
 
 #include <algorithm>
 #include <chrono>
@@ -50,14 +51,46 @@ void ScnVm::ForgetRoutines()
     m_routines.clear();
 }
 
+namespace {
+
+constexpr uint32_t kX86StackTop = 0x0A100000u;
+constexpr uint32_t kX86Arguments = 0x0A200000u;
+
+class VmX86Memory final : public IX86Memory
+{
+public:
+    explicit VmX86Memory(ScnVm& vm) : m_vm(vm) {}
+    uint8_t Read8(uint32_t addr) override { return m_vm.ReadByte(int(addr)); }
+    uint16_t Read16(uint32_t addr) override { return uint16_t(m_vm.Read16(int(addr))); }
+    uint32_t Read32(uint32_t addr) override { return uint32_t(m_vm.Read32(int(addr))); }
+    void Write8(uint32_t addr, uint8_t val) override { m_vm.WriteByte(int(addr), val); }
+    void Write16(uint32_t addr, uint16_t val) override { m_vm.Write16(int(addr), int(val)); }
+    void Write32(uint32_t addr, uint32_t val) override { m_vm.Write32(int(addr), int(val)); }
+
+private:
+    ScnVm& m_vm;
+};
+
+} // namespace
+
 void ScnVm::RunX86(ScnContext& c, const ScnNativeArgs& a)
 {
-    // (its first arguments told: the case its C++ version leaves to the x86 code)
-    std::string args;
-    for (int k = 0; k < 8; k++)
-        args += std::format("{}{:X}", k == 0 ? "" : " ", uint32_t(NativeArg(a, k)));
-    throw Error(c, std::format("Embedded x86 routine at module offset {:05X} (signature {}) needs the x86 interpreter, not ported yet (l[0..7] {})",
-                               m_nativeTarget - c.Base, NativeSignature(m_nativeTarget), args));
+    Write32(int(kX86Arguments), a.B);
+    Write32(int(kX86Arguments + 4), a.A);
+    Write32(int(kX86Arguments + 8), a.S);
+    Write32(int(kX86Arguments + 12), a.F);
+    Write32(int(kX86Arguments + 16), a.Stack);
+    try
+    {
+        VmX86Memory mem(*this);
+        X86Cpu cpu(mem);
+        cpu.Call(uint32_t(m_nativeTarget), kX86Arguments, kX86StackTop);
+    }
+    catch (const std::exception& ex)
+    {
+        throw Error(c, std::format("Embedded x86 routine at module offset {:05X} (signature {}): {}",
+                                   m_nativeTarget - c.Base, NativeSignature(m_nativeTarget), ex.what()));
+    }
 }
 
 // START 75C3D of Oreimo (6A6ED Azu, 5D88B Ero-On!, 75ED7 Homu, 76167 Yuru, 76687 Nyaru, 76647

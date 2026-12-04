@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "forkRepository": "https://github.com/retrom-project/OpenShiina",
+  "defaultBranch": "retrom/0.9.1.1",
+  "upstreamMirrorBranch": "master",
+  "upstreams": [
+    {
+      "role": "engine",
+      "repository": "https://github.com/kagaminehaku/OpenShiina",
+      "refType": "TAG",
+      "ref": "v0.9.1.1",
+      "commit": "ee7eab118eb3eb7822d1e5407c52d2b0ae95619d"
+    }
+  ],
+  "releaseTagPattern": "^retrom-core-0\\.9\\.1\\.1-r[1-9][0-9]*(-rc\\.[1-9][0-9]*)?$",
+  "adapterAbi": "openshiina-host-v1",
+  "releaseAssets": [
+    "openshiina.mjs",
+    "openshiina-worker.mjs",
+    "openshiina.wasm",
+    "audio-worklet.mjs",
+    "font.ttf",
+    "LICENSE",
+    "FONT-OFL.txt",
+    "THIRD-PARTY-NOTICES.md",
+    "openshiina-source.tar.gz",
+    "rpg-runtime-release.json"
+  ]
+}

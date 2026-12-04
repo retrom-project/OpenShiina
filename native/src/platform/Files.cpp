@@ -21,6 +21,13 @@ namespace fs = std::filesystem;
 
 namespace openshiina::Files {
 
+namespace {
+VirtualFs* s_vfs = nullptr;
+} // namespace
+
+void SetVirtualFs(VirtualFs* fs) { s_vfs = fs; }
+VirtualFs* GetVirtualFs() { return s_vfs; }
+
 fs::path ToPath(const std::string& utf8)
 {
     return fs::path(std::u8string(utf8.begin(), utf8.end()));
@@ -56,18 +63,24 @@ std::FILE* Open(const std::string& path, const char* mode)
 
 bool IsFile(const std::string& path)
 {
+    if (s_vfs)
+        return s_vfs->IsFile(path);
     std::error_code ec;
     return fs::is_regular_file(ToPath(path), ec);
 }
 
 bool IsDirectory(const std::string& path)
 {
+    if (s_vfs)
+        return s_vfs->IsDirectory(path);
     std::error_code ec;
     return fs::is_directory(ToPath(path), ec);
 }
 
 bool CreateDirectories(const std::string& path)
 {
+    if (s_vfs)
+        return s_vfs->CreateDirectories(path);
     std::error_code ec;
     fs::create_directories(ToPath(path), ec);
     return IsDirectory(path);
@@ -75,6 +88,8 @@ bool CreateDirectories(const std::string& path)
 
 static std::vector<std::string> Names(const std::string& folder, bool folders, std::string* error)
 {
+    if (s_vfs)
+        return folders ? s_vfs->FolderNames(folder) : s_vfs->FileNames(folder);
     std::vector<std::string> names;
     std::error_code ec;
     fs::directory_iterator it(ToPath(folder), ec), end;
@@ -93,18 +108,24 @@ static std::vector<std::string> Names(const std::string& folder, bool folders, s
 
 bool IsFile(const std::string& path)
 {
+    if (s_vfs)
+        return s_vfs->IsFile(path);
     struct stat st;
     return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
 
 bool IsDirectory(const std::string& path)
 {
+    if (s_vfs)
+        return s_vfs->IsDirectory(path);
     struct stat st;
     return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 bool CreateDirectories(const std::string& path)
 {
+    if (s_vfs)
+        return s_vfs->CreateDirectories(path);
     if (path.empty() || IsDirectory(path))
         return true;
     std::string parent = DirectoryName(path);
@@ -116,6 +137,8 @@ bool CreateDirectories(const std::string& path)
 
 static std::vector<std::string> Names(const std::string& folder, bool folders, std::string* error)
 {
+    if (s_vfs)
+        return folders ? s_vfs->FolderNames(folder) : s_vfs->FileNames(folder);
     std::vector<std::string> names;
     DIR* dir = opendir(folder.c_str());
     if (!dir)
@@ -176,8 +199,71 @@ std::string Extension(const std::string& path)
 std::vector<std::string> FileNames(const std::string& folder, std::string* error) { return Names(folder, false, error); }
 std::vector<std::string> FolderNames(const std::string& folder, std::string* error) { return Names(folder, true, error); }
 
+std::optional<int64_t> FileSize(const std::string& path)
+{
+    if (s_vfs)
+        return s_vfs->FileSize(path);
+    std::error_code ec;
+    auto size = fs::file_size(ToPath(path), ec);
+    return ec ? std::nullopt : std::optional<int64_t>(int64_t(size));
+}
+
+uint32_t ReadAt(const std::string& path, int64_t offset, uint8_t* dst, uint32_t count)
+{
+    if (offset < 0 || count == 0)
+        return 0;
+    if (s_vfs)
+    {
+        constexpr uint32_t kMaxChunk = 65536;
+        uint32_t total = 0;
+        while (total < count)
+        {
+            uint32_t want = std::min(kMaxChunk, count - total);
+            uint32_t got = s_vfs->ReadAt(path, offset + total, dst + total, want);
+            total += got;
+            if (got < want)
+                break;
+        }
+        return total;
+    }
+    std::FILE* file = Open(path, "rb");
+    if (!file)
+        return 0;
+#ifdef _WIN32
+    bool ok = _fseeki64(file, offset, SEEK_SET) == 0;
+#else
+    bool ok = fseeko(file, off_t(offset), SEEK_SET) == 0;
+#endif
+    uint32_t got = ok ? uint32_t(std::fread(dst, 1, count, file)) : 0;
+    std::fclose(file);
+    return got;
+}
+
 bool ReadAll(const std::string& path, std::vector<uint8_t>& data)
 {
+    if (s_vfs)
+    {
+        auto sz = s_vfs->FileSize(path);
+        if (!sz || *sz < 0)
+            return false;
+        data.resize(size_t(*sz));
+        if (*sz == 0)
+            return true;
+        constexpr uint32_t kMaxChunk = 65536;
+        int64_t pos = 0;
+        while (pos < *sz)
+        {
+            uint32_t want = uint32_t(std::min<int64_t>(kMaxChunk, *sz - pos));
+            uint32_t got = s_vfs->ReadAt(path, pos, data.data() + pos, want);
+            pos += got;
+            if (got < want)
+            {
+                data.resize(size_t(pos));
+                break;
+            }
+        }
+        return true;
+    }
     std::FILE* file = Open(path, "rb");
     if (!file)
         return false;
@@ -207,6 +293,35 @@ bool ReadAll(const std::string& path, std::vector<uint8_t>& data)
     bool ok = !std::ferror(file);
     std::fclose(file);
     return ok;
+}
+
+bool WriteAll(const std::string& path, const uint8_t* data, size_t size)
+{
+    if (s_vfs)
+        return s_vfs->WriteAll(path, data, size);
+    std::FILE* file = Open(path, "wb");
+    if (!file)
+        return false;
+    bool ok = size == 0 || std::fwrite(data, 1, size, file) == size;
+    std::fclose(file);
+    return ok;
+}
+
+bool Remove(const std::string& path)
+{
+    if (s_vfs)
+        return s_vfs->Remove(path);
+    std::error_code ec;
+    return fs::remove(ToPath(path), ec) && !ec;
+}
+
+bool Rename(const std::string& from, const std::string& to)
+{
+    if (s_vfs)
+        return s_vfs->Rename(from, to);
+    std::error_code ec;
+    fs::rename(ToPath(from), ToPath(to), ec);
+    return !ec;
 }
 
 } // namespace openshiina::Files

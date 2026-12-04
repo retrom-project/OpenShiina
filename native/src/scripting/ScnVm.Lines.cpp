@@ -153,7 +153,7 @@ std::u32string ScnVm::Comparable(const uint8_t* text, size_t length)
             break;
         if (b == '\r' || b == '\n')
             continue;
-        bool lead = (b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC);
+        bool lead = Text::IsLeadByte(b);
         if (lead && i + 1 < length)
         {
             int code = b << 8 | text[i + 1];
@@ -163,13 +163,13 @@ std::u32string ScnVm::Comparable(const uint8_t* text, size_t length)
                 s.push_back(char32_t(code));
             }
             else
-                AppendUtf8(s, Text::Cp932ToUtf8(text + i, 2));
+                AppendUtf8(s, Text::ToUtf8(text + i, 2));
             i++;
         }
         else if (b < 0x80)
             s.push_back(b);
         else
-            AppendUtf8(s, Text::Cp932ToUtf8(text + i, 1));
+            AppendUtf8(s, Text::ToUtf8(text + i, 1));
     }
     return FoldWidths(s);
 }

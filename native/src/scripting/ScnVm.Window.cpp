@@ -109,13 +109,17 @@ void ScnVm::RegisterWindow()
         return 0;
     });
     // 0960 text, x, y, w, h, v: an edit box on the window (at most 256 controls), v its handle;
-    // 097E hwnd: it goes. The players show no box yet: its text is what the scripts set
+    // 097E hwnd: it goes. If the host provides a self-drawn EditBox callback, prompt with it.
     Register(0x0960, [](ScnVm& vm, ScnContext& c, const ScnInstruction& i) {
         std::string text = vm.ReadString(vm.Value(c, i.Args[0]));
-        for (int k = 1; k <= 4; k++)
-            vm.Value(c, i.Args[size_t(k)]);
+        int x = vm.Value(c, i.Args[1]);
+        int y = vm.Value(c, i.Args[2]);
+        int w = vm.Value(c, i.Args[3]);
+        int h = vm.Value(c, i.Args[4]);
         if (int(vm.m_controls.size()) >= MaxControls)
             return 2;
+        if (auto edited = vm.m_host.EditBox(text, x, y, w, h))
+            text = std::move(*edited);
         int hwnd = ControlHandle;
         while (vm.m_controls.count(hwnd))
             hwnd++;

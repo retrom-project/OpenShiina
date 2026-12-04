@@ -6,16 +6,58 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "io/ArcView.h"
 #include "io/Binary.h"
 #include "scripting/ScnFonts.h"
 
 namespace openshiina::scripting {
+
+/// Streaming byte queue for on-demand MPEG movie audio decoding without full-file buffering.
+struct StreamingAudioBuffer
+{
+    std::mutex Lock;
+    Bytes Data;
+    size_t ReadPos = 0;
+    bool Eof = false;
+    bool HasHeader = false;
+    int Channels = 2;
+    int Rate = 44100;
+
+    void Push(const uint8_t* bytes, size_t count)
+    {
+        if (!bytes || count == 0)
+            return;
+        std::lock_guard guard(Lock);
+        if (ReadPos >= 65536 && ReadPos >= Data.size() / 2)
+        {
+            Data.erase(Data.begin(), Data.begin() + std::ptrdiff_t(ReadPos));
+            ReadPos = 0;
+        }
+        Data.insert(Data.end(), bytes, bytes + count);
+    }
+
+    void MarkEof()
+    {
+        std::lock_guard guard(Lock);
+        Eof = true;
+    }
+
+    void Reset()
+    {
+        std::lock_guard guard(Lock);
+        Data.clear();
+        ReadPos = 0;
+        Eof = false;
+    }
+};
 
 class ScnVm;
 /// A solid pen: style (PS_SOLID 0 ... PS_NULL 5), width and colour (0x00BBGGRR).
@@ -57,6 +99,8 @@ public:
     virtual ~IScnMusic() = default;
     /// A stream of a sound file (OGV, Ogg Vorbis, PAD or RIFF WAVE); 0 when it cannot be played.
     virtual int Open(const Bytes& file) = 0;
+    /// A streaming MPEG audio pipe fed incrementally during movie playback; 0 when unsupported.
+    virtual int OpenStream(std::shared_ptr<StreamingAudioBuffer>) { return 0; }
     virtual void Close(int stream) = 0;
     /// Plays from the start, looping when loop is set.
     virtual void Play(int stream, bool loop) = 0;
@@ -114,6 +158,9 @@ public:
     /// A file of the game folder itself (RIO.INI, movies); false when missing.
     virtual bool ReadLooseFile(const std::string& name, Bytes& data) = 0;
 
+    /// Opens a bounded random-access view of a loose file (for streaming large movies without full read).
+    virtual std::unique_ptr<ArcView> OpenLooseView(const std::string&) { return nullptr; }
+
     /// The length ReadLooseFile gives, without reading the file; none when it is missing.
     virtual std::optional<int64_t> LooseFileSize(const std::string& name)
     {
@@ -149,6 +196,12 @@ public:
 
     /// A message box; returns the button as Windows numbers it (1 OK, 2 cancel, 6 yes, 7 no).
     virtual int MessageBox(const std::string& text, const std::string& caption, int type) = 0;
+
+    /// An optional edit box prompt (op_0960); returns edited text in active encoding, or nullopt to keep initial.
+    virtual std::optional<std::string> EditBox(const std::string& /*initialText*/, int /*x*/, int /*y*/, int /*w*/, int /*h*/)
+    {
+        return std::nullopt;
+    }
 
     /// The font engine text is drawn with, or null to measure and draw nothing.
     virtual IScnFonts* Fonts() { return nullptr; }

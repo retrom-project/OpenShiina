@@ -12,6 +12,7 @@
 namespace openshiina::game {
 
 using archives::EncryptionScheme;
+using archives::Pk02Archive;
 using archives::WarcArchive;
 using archives::WarcOpener;
 
@@ -76,23 +77,27 @@ bool IsEngineIni(const std::string& path)
     Bytes bytes;
     if (!Files::ReadAll(path, bytes))
         return false;
-    std::string text = Text::Cp932ToUtf8(bytes.data(), bytes.size());
-    size_t start = 0;
-    while (start < text.size())
+    for (Text::Encoding enc : {Text::Encoding::Cp932, Text::Encoding::Big5, Text::Encoding::Gbk, Text::Encoding::Utf8})
     {
-        size_t end = text.find('\n', start);
-        std::string line = Trim(text.substr(start, end == std::string::npos ? std::string::npos : end - start));
-        if (!line.empty() && line[0] != ';')
+        std::string text = Text::ToUtf8(bytes.data(), bytes.size(), enc);
+        size_t start = 0;
+        while (start < text.size())
         {
-            // "[椎名里緒 v2.34]", or "[Rio Shiina v2.37]" (CC Hospital's CCH.ini)
-            std::string lower = line.substr(0, 11);
-            for (char& ch : lower)
-                ch = char(std::tolower(static_cast<unsigned char>(ch)));
-            return line.rfind("[椎名里緒", 0) == 0 || lower == "[rio shiina";
+            size_t end = text.find('\n', start);
+            std::string line = Trim(text.substr(start, end == std::string::npos ? std::string::npos : end - start));
+            if (!line.empty() && line[0] != ';')
+            {
+                std::string lower = line.substr(0, 11);
+                for (char& ch : lower)
+                    ch = char(std::tolower(static_cast<unsigned char>(ch)));
+                if (line.rfind("[椎名里緒", 0) == 0 || line.rfind("[椎名里绪", 0) == 0 || lower == "[rio shiina")
+                    return true;
+                break;
+            }
+            if (end == std::string::npos)
+                break;
+            start = end + 1;
         }
-        if (end == std::string::npos)
-            break;
-        start = end + 1;
     }
     return false;
 }
@@ -135,6 +140,33 @@ std::unique_ptr<GameData> GameData::Open(const std::string& folder, std::shared_
                 data->m_shared.insert(candidate.Archive);
     if (data->m_archives.empty())
         throw InvalidDataError("No archive in " + folder + " could be opened with the " + scheme->Name + " scheme.");
+    // Mount any generic PK02 overlay archives found in the game folder (by 4-byte "PK02" header).
+    std::vector<std::string> rootFiles = Sorted(Files::FileNames(folder));
+    for (const auto& name : rootFiles)
+    {
+        std::string full = Files::Combine(folder, name);
+        if (!Pk02Archive::IsPk02(full))
+            continue;
+        std::unique_ptr<Pk02Archive> pk;
+        try
+        {
+            pk = Pk02Archive::TryOpen(std::make_unique<ArcView>(full));
+        }
+        catch (const std::exception&)
+        {
+            pk = nullptr;
+        }
+        if (!pk)
+            continue;
+        for (const auto& entry : pk->Entries)
+        {
+            std::string stem = Fold(Stem(entry.Name));
+            data->m_overlayByStem[stem].push_back({pk.get(), &entry});
+            data->m_overlayByName.emplace(Fold(FileName(entry.Name)), OverlayCandidate{pk.get(), &entry});
+        }
+        data->m_overlays.push_back(std::move(pk));
+    }
+
     // The engine mounts the archive RIO.INI names (Arc=) before the first script runs, so its
     // files come first
     if (auto ini = EngineIni(folder))
@@ -162,7 +194,15 @@ std::optional<std::string> GameData::FindArchive(const std::string& folder)
             wars.push_back(name);
     if (wars.empty())
         return std::nullopt;
-    return Files::Combine(folder, Sorted(wars).front());
+    auto sorted = Sorted(wars);
+    // Prefer a genuine WARC archive over MPEG-1 movies disguised with a .WAR extension.
+    for (const auto& name : sorted)
+    {
+        std::string full = Files::Combine(folder, name);
+        if (WarcOpener::ArchiveVersion(full).has_value())
+            return full;
+    }
+    return Files::Combine(folder, sorted.front());
 }
 
 std::optional<std::string> GameData::ResolvePath(const std::string& folder, const std::string& path)
@@ -286,8 +326,37 @@ std::optional<GameData::Candidate> GameData::Find(const std::string& path, std::
     return Pick(list, [](const Candidate&) { return true; });
 }
 
+std::optional<GameData::OverlayCandidate> GameData::FindOverlay(const std::string& path, std::initializer_list<const char*> extensions) const
+{
+    if (m_overlays.empty() || Trim(path).empty())
+        return std::nullopt;
+    auto found = m_overlayByStem.find(Fold(Stem(path)));
+    if (found == m_overlayByStem.end())
+        return std::nullopt;
+    const auto& list = found->second;
+    std::string ext = Extension(Trim(path));
+    if (!ext.empty())
+    {
+        for (const auto& c : list)
+            if (Text::EqualsIgnoreCase(Extension(c.Entry->Name), ext))
+                return c;
+    }
+    for (const auto& c : list)
+        for (const char* e : extensions)
+            if (Text::EqualsIgnoreCase(Extension(c.Entry->Name), e))
+                return c;
+    if (list.size() == 1 && ext.empty())
+        return list[0];
+    return std::nullopt;
+}
+
 bool GameData::Read(const std::string& path, Bytes& data, std::initializer_list<const char*> extensions)
 {
+    if (auto ov = FindOverlay(path, extensions))
+    {
+        data = ov->Archive->OpenEntry(*ov->Entry);
+        return true;
+    }
     auto found = Find(path, extensions);
     if (!found)
         return false;
@@ -305,6 +374,8 @@ bool GameData::Read(const std::string& path, Bytes& data, std::initializer_list<
 
 std::optional<int64_t> GameData::Size(const std::string& path, std::initializer_list<const char*> extensions)
 {
+    if (auto ov = FindOverlay(path, extensions))
+        return int64_t(ov->Entry->UnpackedSize);
     auto found = Find(path, extensions);
     if (!found)
         return std::nullopt;
@@ -315,12 +386,35 @@ std::vector<std::string> GameData::Names(const std::string& extension) const
 {
     std::vector<std::string> names;
     std::set<std::string> seen;
+    for (const auto& pk : m_overlays)
+        for (const auto& e : pk->Entries)
+            if (Text::EqualsIgnoreCase(Extension(e.Name), extension) && seen.insert(Fold(e.Name)).second)
+                names.push_back(e.Name);
     for (const auto& stem : m_stems)
         if (auto found = m_byStem.find(stem); found != m_byStem.end())
             for (const auto& c : found->second)
                 if (Text::EqualsIgnoreCase(Extension(c.Entry->Name), extension) && seen.insert(Fold(c.Entry->Name)).second)
                     names.push_back(c.Entry->Name);
     return names;
+}
+
+std::vector<std::string> GameData::OverlayFiles(const std::string& extension) const
+{
+    std::vector<std::string> out;
+    for (const auto& pk : m_overlays)
+        for (const auto& e : pk->Entries)
+            if (extension.empty() || Text::EqualsIgnoreCase(Extension(e.Name), extension))
+                out.push_back(e.Name);
+    return out;
+}
+
+bool GameData::ReadOverlayFile(const std::string& name, Bytes& data)
+{
+    auto it = m_overlayByName.find(Fold(FileName(name)));
+    if (it == m_overlayByName.end())
+        return false;
+    data = it->second.Archive->OpenEntry(*it->second.Entry);
+    return true;
 }
 
 std::optional<int64_t> GameData::Size(const std::string& archive, const std::string& path)

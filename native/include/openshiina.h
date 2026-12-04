@@ -90,6 +90,12 @@ typedef struct os_callbacks
      * max_count 32-byte null-terminated Shift-JIS face names written into buffer; returns the
      * total number of faces (called again with room when it was more). May be null. */
     int32_t (*font_faces)(void* user, uint8_t* buffer, int32_t max_count);
+    /* Optional op_0960 edit box prompt: initial_text in UTF-8; writes accepted UTF-8 into out_buffer
+     * (out_size bytes max, NUL-terminated) and returns 1 if accepted, 0 to keep initial_text. May be null. */
+    int32_t (*edit_box)(void* user, const char* initial_text, int32_t x, int32_t y, int32_t w, int32_t h,
+                        char* out_buffer, int32_t out_size);
+    /* Optional save mutation hook: kind 1 = write, 2 = delete, 3 = move/rename. May be null. */
+    void (*on_save_write)(void* user, const char* name, int32_t kind, int32_t byte_size);
 } os_callbacks;
 
 /* A rectangle of the game's picture, left and top included, right and bottom not (empty when
