@@ -6,6 +6,8 @@
 //   - Generic classification of genuine player saves vs startup/settings/read-pointer flushes
 //     (zero per-game whitelists or hardcoded game names).
 
+import {toUint8ArrayView} from "./realm.mjs";
+
 export const saveFormat = "openshiina-save-files";
 export const maximumEncodedBytes = 128 * 1024 * 1024;
 export const maximumDecodedBytes = 64 * 1024 * 1024;
@@ -182,7 +184,8 @@ export class SaveStore {
     const relative = normalizeRelativePath(rawPath);
     const now = options.now ?? Date.now();
     const userInteracted = options.userInteracted ?? this.hasUserInteraction;
-    const copy = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes);
+    const view = toUint8ArrayView(bytes);
+    const copy = view ? view.slice() : new Uint8Array(bytes);
 
     const existing = this.entries.get(relative);
     const diff = countDiffBytes(existing?.bytes || null, copy);

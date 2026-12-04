@@ -1,6 +1,7 @@
 // Retrom OpenShiina Web Worker running Emscripten WASM core + 64 KiB LRU VFS + SaveStore (GPL-3.0-or-later).
 import createOpenShiinaModule from "../../build/wasm/openshiina_wasm.mjs";
 import {SaveStore} from "./save-store.mjs";
+import {errorMessage} from "./realm.mjs";
 
 const CHUNK_SIZE = 65536;
 const MAX_CACHE_CHUNKS = 128; // 8 MiB bounded LRU cache
@@ -510,7 +511,7 @@ function tick() {
   } catch (error) {
     running = false;
     ended = true;
-    self.postMessage({type: "failure", error: error instanceof Error ? error.message : String(error)});
+    self.postMessage({type: "failure", error: errorMessage(error)});
     return;
   }
   scheduleNextTick();
@@ -725,7 +726,7 @@ self.onmessage = async event => {
       return;
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = errorMessage(error);
     if (typeof msg.id === "number") {
       self.postMessage({type: "result", id: msg.id, error: message});
     } else {

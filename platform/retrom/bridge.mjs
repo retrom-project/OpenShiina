@@ -3,6 +3,7 @@
 import {attachInput} from "./input.mjs";
 import {openAudio} from "./audio.mjs";
 import {showEditBox, showMessageBox} from "./dialogs.mjs";
+import {isBlobLike, toErrorObject, toUint8ArrayView} from "./realm.mjs";
 
 export const abi = "openshiina-host-v1";
 
@@ -99,7 +100,13 @@ export async function create(options) {
 
   const failure = error => {
     if (!stopped) {
-      onFailure?.(error instanceof Error ? error : new Error(String(error)));
+      const normalized = toErrorObject(error);
+      if (!readyState && pending.has(0)) {
+        const startCall = pending.get(0);
+        pending.delete(0);
+        startCall.reject(normalized);
+      }
+      onFailure?.(normalized);
       void close().catch(() => {});
     }
   };
@@ -135,11 +142,12 @@ export async function create(options) {
             }
             const bytes = await readFile(file.path, message.offset, message.length);
             if (stopped || Atomics.load(readState, 0) !== 1) return;
-            if (!(bytes instanceof Uint8Array) || bytes.length !== message.length) {
+            const view = toUint8ArrayView(bytes);
+            if (!view || view.byteLength !== message.length) {
               throw new Error("OPENSHIINA_READ_LENGTH_MISMATCH");
             }
-            readData.set(bytes);
-            Atomics.store(readState, 1, bytes.length);
+            readData.set(view);
+            Atomics.store(readState, 1, view.byteLength);
             Atomics.store(readState, 0, 2);
             Atomics.notify(readState, 0);
           } catch (error) {
@@ -259,7 +267,7 @@ export async function create(options) {
       },
       screenshot: async () => {
         const result = await command("screenshot");
-        if (result instanceof Blob) return result;
+        if (isBlobLike(result)) return result;
         if (result && result.kind === "rgba") {
           return await rgbaToPngBlob(canvas, result.buffer, result.width, result.height);
         }
