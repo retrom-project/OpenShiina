@@ -76,6 +76,10 @@ void ScnVm::ScaleArea(ScnContext& c, const ScnNativeArgs& a, bool opaque)
     auto wx = AreaWeights(dW, sW);
     auto wy = AreaWeights(dH, sH);
     int start = src + (sty >> 4) * srcStride + (stx >> 4) * 4;
+    if (stx == 0 && sty == 0 && (sW >> 4) >= ScreenWidth * 9 / 10 && (sH >> 4) >= ScreenHeight * 9 / 10
+        && cols >= 64 && rows >= 48 && cols * 2 <= ScreenWidth && rows * 2 <= ScreenHeight
+        && srcStride >= ScreenWidth * 4 && !IsDisplaySurface(dst))
+        CaptureSaveThumbnailSource(start, srcStride, 32, ScreenWidth, ScreenHeight);
     int target = dst + (dty >> 4) * dstStride + (dtx >> 4) * 4;
     // the source rows and columns the destination takes, exactly: a source pixel is dH (dW) units,
     // a destination pixel takes sH (sW) of them from where the one before ended, the first from ry0

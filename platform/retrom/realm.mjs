@@ -36,3 +36,40 @@ export function isBlobLike(value) {
       typeof value.size === "number",
   );
 }
+
+/**
+ * Synchronizes host-side checkpoint status with monotonic acknowledgedRevision so synchronous
+ * acknowledge(revision) immediately clears `changed` and suppresses stale in-flight worker status
+ * packets from triggering duplicate save uploads.
+ */
+export class SaveStatusSync {
+  constructor() {
+    this.status = {progress: false, revision: "0", changed: false};
+    this.acknowledgedRevision = 0;
+  }
+
+  applyWorkerStatus(next) {
+    const revStr = String(next?.revision ?? "0");
+    const revNum = Number.parseInt(revStr, 10);
+    const changed = Boolean(next?.changed) && (!Number.isFinite(revNum) || revNum > this.acknowledgedRevision);
+    this.status = {
+      progress: Boolean(next?.progress),
+      revision: revStr,
+      changed,
+    };
+    return this.status;
+  }
+
+  acknowledge(revision) {
+    const revStr = String(revision ?? "0");
+    const revNum = Number.parseInt(revStr, 10);
+    if (Number.isFinite(revNum) && revNum > this.acknowledgedRevision) {
+      this.acknowledgedRevision = revNum;
+    }
+    const curNum = Number.parseInt(String(this.status.revision ?? "0"), 10);
+    if (Number.isFinite(curNum) && curNum <= this.acknowledgedRevision && this.status.changed) {
+      this.status = {...this.status, changed: false};
+    }
+    return revStr;
+  }
+}

@@ -2,6 +2,7 @@
 import createOpenShiinaModule from "../../build/wasm/openshiina_wasm.mjs";
 import {SaveStore} from "./save-store.mjs";
 import {errorMessage} from "./realm.mjs";
+import {ScreenshotTracker} from "./screenshot-tracker.mjs";
 
 const CHUNK_SIZE = 65536;
 const MAX_CACHE_CHUNKS = 128; // 8 MiB bounded LRU cache
@@ -188,42 +189,11 @@ let heldButtons = 0;
 let cursorX = 0;
 let cursorY = 0;
 
-// Generic pre-menu gameplay screenshot tracker (zero game-specific logic):
-// Captures crisp gameplay frame before sudden large menu transitions (e.g. Save Menu open)
-// while using live gameplay frame directly on Quick Save!
-let lastRenderedRgba = null;
-let preMenuRgba = null;
-let menuEnteredAt = 0;
+// Generic gameplay screenshot tracker (zero per-game logic):
+// Combines engine full-res save-thumbnail source latch, live dialogue epoch (0083/00A0/00A1),
+// and non-expiring pre-menu gameplay frame tracking.
+const screenshotTracker = new ScreenshotTracker();
 let pendingSaveScreenshot = null; // { rgba: Uint8Array, width, height } | null
-let lastNonBlackAt = 0;
-
-function isFrameVisuallyNonBlank(rgba) {
-  if (!rgba || rgba.length < 16) return false;
-  let nonDark = 0;
-  const step = Math.max(4, Math.floor(rgba.length / 4096) * 4);
-  for (let i = 0; i < rgba.length; i += step) {
-    if (rgba[i] > 10 || rgba[i + 1] > 10 || rgba[i + 2] > 10) {
-      nonDark += 1;
-      if (nonDark >= 16) return true;
-    }
-  }
-  return false;
-}
-
-function frameChangeFraction(prev, next) {
-  if (!prev || !next || prev.length !== next.length || prev.length === 0) return 1;
-  let changed = 0;
-  let samples = 0;
-  const step = Math.max(4, Math.floor(prev.length / 2048) * 4);
-  for (let i = 0; i < prev.length; i += step) {
-    samples += 1;
-    const dr = Math.abs(prev[i] - next[i]);
-    const dg = Math.abs(prev[i + 1] - next[i + 1]);
-    const db = Math.abs(prev[i + 2] - next[i + 2]);
-    if (dr + dg + db > 36) changed += 1;
-  }
-  return samples > 0 ? changed / samples : 0;
-}
 
 function captureCurrentRgbaCopy() {
   if (!wasm || width <= 0 || height <= 0) return null;
@@ -233,18 +203,31 @@ function captureCurrentRgbaCopy() {
   return wasm.HEAPU8.slice(ptr, ptr + byteLen);
 }
 
+function readEngineSaveThumb() {
+  if (!wasm || typeof wasm._osi_save_thumb_epoch !== "function") return null;
+  const epoch = wasm._osi_save_thumb_epoch() | 0;
+  if (epoch <= 0) return null;
+  const tw = wasm._osi_save_thumb_width() | 0;
+  const th = wasm._osi_save_thumb_height() | 0;
+  const ptr = wasm._osi_save_thumb_rgba_ptr();
+  if (!ptr || tw <= 0 || th <= 0) return null;
+  const byteLen = tw * th * 4;
+  return {epoch, width: tw, height: th, rgba: wasm.HEAPU8.subarray(ptr, ptr + byteLen)};
+}
+
 function latchScreenshotForSavePoint() {
-  const now = performance.now();
-  const usePreMenu = preMenuRgba && menuEnteredAt > 0 && now - menuEnteredAt <= 15000 && isFrameVisuallyNonBlank(preMenuRgba);
-  if (usePreMenu) {
-    pendingSaveScreenshot = {rgba: preMenuRgba.slice(), width, height};
-    return;
-  }
   const live = captureCurrentRgbaCopy();
-  if (live && isFrameVisuallyNonBlank(live)) {
-    pendingSaveScreenshot = {rgba: live, width, height};
-  } else if (preMenuRgba && isFrameVisuallyNonBlank(preMenuRgba)) {
-    pendingSaveScreenshot = {rgba: preMenuRgba.slice(), width, height};
+  const gpEpoch = wasm && typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
+  const engineThumb = readEngineSaveThumb();
+  const chosen = screenshotTracker.selectForSavePoint({
+    liveRgba: live,
+    width,
+    height,
+    gameplayEpoch: gpEpoch,
+    engineThumb,
+  });
+  if (chosen) {
+    pendingSaveScreenshot = {rgba: chosen.rgba, width: chosen.width, height: chosen.height};
   }
 }
 
@@ -314,8 +297,7 @@ function resizeCanvasIfNeeded() {
   canvas.height = h;
   ctx = canvas.getContext("2d", {alpha: false});
   imageData = ctx ? ctx.createImageData(w, h) : null;
-  lastRenderedRgba = null;
-  preMenuRgba = null;
+  screenshotTracker.reset(w, h);
   self.postMessage({type: "size", width: w, height: h});
 }
 
@@ -335,29 +317,13 @@ function presentFrame(forceFull = false) {
   const byteLen = width * height * 4;
   const view = wasm.HEAPU8.subarray(ptr, ptr + byteLen);
 
-  // Track sudden full-screen menu transitions (e.g. entering Save Menu) vs steady gameplay.
-  const now = performance.now();
   const dirtyAreaRatio = ((r - l) * (b - t)) / Math.max(1, width * height);
-  if (dirtyAreaRatio >= 0.65 && lastRenderedRgba && isFrameVisuallyNonBlank(lastRenderedRgba)) {
-    const frac = frameChangeFraction(lastRenderedRgba, view);
-    if (frac >= 0.45 && saveStore?.hasUserInteraction) {
-      if (!menuEnteredAt || now - menuEnteredAt > 15000) {
-        preMenuRgba = lastRenderedRgba.slice();
-      }
-      menuEnteredAt = now;
-    }
-  }
+  const gpEpoch = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
+  const thumbEpoch = typeof wasm._osi_save_thumb_epoch === "function" ? wasm._osi_save_thumb_epoch() | 0 : 0;
+  screenshotTracker.onFrame(view, width, height, dirtyAreaRatio, gpEpoch, thumbEpoch, Boolean(saveStore?.hasUserInteraction));
 
   imageData.data.set(view);
   ctx.putImageData(imageData, 0, 0, l, t, r - l, b - t);
-
-  if (isFrameVisuallyNonBlank(view)) {
-    if (!lastRenderedRgba || lastRenderedRgba.length !== byteLen) {
-      lastRenderedRgba = new Uint8Array(byteLen);
-    }
-    lastRenderedRgba.set(view);
-    lastNonBlackAt = now;
-  }
   return true;
 }
 
@@ -429,10 +395,9 @@ function handleInput(input) {
     const pt = makePointLParam(cursorX, cursorY);
     if (input.pressed) {
       saveStore?.markUserInteraction();
-      // Right-click commonly opens in-game Save/Load/System menu: snapshot pre-menu gameplay frame!
-      if (input.button === 2 && lastRenderedRgba && isFrameVisuallyNonBlank(lastRenderedRgba)) {
-        preMenuRgba = lastRenderedRgba.slice();
-        menuEnteredAt = performance.now();
+      // Right-click commonly opens in-game Save/Load/System menu when in live gameplay.
+      if (input.button === 2) {
+        screenshotTracker.onMenuTrigger();
       }
     }
     if (input.button === 0) {
@@ -460,9 +425,8 @@ function handleInput(input) {
     const [vk, scan] = mapped;
     if (input.pressed) {
       saveStore?.markUserInteraction();
-      if (vk === 0x1b && lastRenderedRgba && isFrameVisuallyNonBlank(lastRenderedRgba)) {
-        preMenuRgba = lastRenderedRgba.slice();
-        menuEnteredAt = performance.now();
+      if (vk === 0x1b) {
+        screenshotTracker.onMenuTrigger();
       }
       heldKeys.set(vk, scan);
     } else {
@@ -688,7 +652,7 @@ self.onmessage = async event => {
       return;
     }
     if (msg.type === "screenshot") {
-      const rgba = captureCurrentRgbaCopy() || lastRenderedRgba;
+      const rgba = captureCurrentRgbaCopy() || screenshotTracker.lastRenderedRgba;
       if (!rgba || width <= 0 || height <= 0) {
         throw new Error("OPENSHIINA_SCREENSHOT_UNAVAILABLE");
       }
@@ -706,7 +670,9 @@ self.onmessage = async event => {
       let shotBlob = null;
       let rgbaTransfer = null;
       if (needsShot) {
-        const chosen = pendingSaveScreenshot || (lastRenderedRgba ? {rgba: lastRenderedRgba, width, height} : null);
+        const chosen =
+          pendingSaveScreenshot ||
+          (screenshotTracker.lastRenderedRgba ? {rgba: screenshotTracker.lastRenderedRgba, width, height} : null);
         pendingSaveScreenshot = null;
         if (chosen && chosen.rgba && chosen.width > 0 && chosen.height > 0) {
           const encoded = await encodePngOrRgba(chosen.rgba, chosen.width, chosen.height);

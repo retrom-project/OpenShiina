@@ -565,6 +565,15 @@ public:
     uint64_t HitTargetsKey();
     /// How many messages the scripts have set (0083, 00A0: the text window's, drawn over frames).
     uint64_t MessagesSet = 0;
+    /// Monotonic counter incremented when live gameplay dialogue is set or restored (0083 / 00A0 / 00A1).
+    int32_t GameplayTextEpoch = 0;
+    /// Full-resolution RGBA frame latched when the game generically captures a save thumbnail.
+    openshiina::Bytes SaveThumbRgba;
+    int32_t SaveThumbWidth = 0;
+    int32_t SaveThumbHeight = 0;
+    int32_t SaveThumbEpoch = 0;
+    void CaptureSaveThumbnailSource(int srcAddr, int srcStride, int srcBpp, int srcW, int srcH);
+    bool IsDisplaySurface(int address);
     /// How many times 04C7 looked under a point, and the last point (the scripts' coordinates,
     /// which can be the mouse's moved by a layer's offset).
     uint64_t HitTests = 0;

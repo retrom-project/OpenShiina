@@ -120,6 +120,8 @@ export class SaveStore {
     this.savePoint = 0;
     this.acknowledgedSavePoint = 0;
     this.capturedSavePoint = 0;
+    this.lastExportedRevision = 0;
+    this.lastExportedSavePoint = 0;
     this.changedAt = 0;
     this.hasUserInteraction = false;
 
@@ -268,8 +270,14 @@ export class SaveStore {
   }
 
   acknowledge(revision) {
-    if (String(this.revision) === String(revision)) {
-      this.acknowledged = this.revision;
+    const rev = Number.parseInt(String(revision ?? "0"), 10);
+    if (Number.isFinite(rev) && rev > this.acknowledged) {
+      this.acknowledged = Math.min(rev, this.revision);
+    }
+    if (String(revision) === String(this.lastExportedRevision) && this.lastExportedSavePoint > this.acknowledgedSavePoint) {
+      this.acknowledgedSavePoint = this.lastExportedSavePoint;
+    }
+    if (this.acknowledged >= this.revision) {
       this.acknowledgedSavePoint = this.savePoint;
       this.changedAt = 0;
     }
@@ -308,6 +316,8 @@ export class SaveStore {
 
     const isNewSavePoint = this.savePoint !== this.capturedSavePoint;
     this.capturedSavePoint = this.savePoint;
+    this.lastExportedRevision = this.revision;
+    this.lastExportedSavePoint = this.savePoint;
 
     if (!isNewSavePoint) {
       return {

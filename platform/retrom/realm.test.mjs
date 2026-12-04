@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
-import {errorMessage, isBlobLike, toErrorObject, toUint8ArrayView} from "./realm.mjs";
+import {SaveStatusSync, errorMessage, isBlobLike, toErrorObject, toUint8ArrayView} from "./realm.mjs";
 import {SaveStore} from "./save-store.mjs";
 
 test("toUint8ArrayView accepts cross-realm Uint8Array and subviews without instanceof failure", () => {
@@ -56,4 +56,25 @@ test("isBlobLike recognizes cross-realm Blob-like objects and SaveStore accepts 
   assert.equal(restored.length, 1);
   assert.equal(restored[0].bytes.length, 32);
   assert.equal(restored[0].bytes[0], 0x5a);
+});
+
+test("Bug #3 repro: SaveStatusSync synchronously clears changed on acknowledge and drops stale worker status", () => {
+  const sync = new SaveStatusSync();
+  assert.deepEqual(sync.status, {progress: false, revision: "0", changed: false});
+
+  // Worker reports save revision "2" ready to upload
+  sync.applyWorkerStatus({progress: true, revision: "2", changed: true});
+  assert.deepEqual(sync.status, {progress: true, revision: "2", changed: true});
+
+  // Host uploads revision "2" and immediately calls acknowledge("2") then polls status() synchronously
+  sync.acknowledge("2");
+  assert.deepEqual(sync.status, {progress: true, revision: "2", changed: false});
+
+  // Stale in-flight worker status for revision "2" with changed:true must NOT re-trigger upload
+  sync.applyWorkerStatus({progress: true, revision: "2", changed: true});
+  assert.deepEqual(sync.status, {progress: true, revision: "2", changed: false});
+
+  // Subsequent newer save revision "3" must immediately mark changed:true again
+  sync.applyWorkerStatus({progress: true, revision: "3", changed: true});
+  assert.deepEqual(sync.status, {progress: true, revision: "3", changed: true});
 });

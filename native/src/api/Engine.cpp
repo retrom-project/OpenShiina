@@ -792,4 +792,26 @@ int32_t os_report(os_engine* engine, const char* what, char* buffer, int32_t siz
     return int32_t(text.size());
 }
 
+int32_t os_gameplay_epoch(os_engine* engine)
+{
+    if (!engine || !engine->Vm)
+        return 0;
+    return engine->Vm->GameplayTextEpoch;
+}
+
+const uint8_t* os_save_thumbnail(os_engine* engine, int32_t* width, int32_t* height, int32_t* epoch)
+{
+    if (!engine || !engine->Vm || engine->Vm->SaveThumbRgba.empty())
+    {
+        if (width) *width = 0;
+        if (height) *height = 0;
+        if (epoch) *epoch = 0;
+        return nullptr;
+    }
+    if (width) *width = engine->Vm->SaveThumbWidth;
+    if (height) *height = engine->Vm->SaveThumbHeight;
+    if (epoch) *epoch = engine->Vm->SaveThumbEpoch;
+    return engine->Vm->SaveThumbRgba.data();
+}
+
 } // extern "C"

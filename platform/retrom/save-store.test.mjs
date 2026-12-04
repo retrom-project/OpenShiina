@@ -139,3 +139,17 @@ test("restore validates namespaces, strict dedup, and restores files cleanly", (
     /OPENSHIINA_SAVE_INVALID/,
   );
 });
+
+test("mid-upload non-savePoint write does not cause duplicate immediate sync after acknowledge", () => {
+  const store = new SaveStore("digest-4", null);
+  store.markUserInteraction();
+  store.write("save01.dat", new Uint8Array(2048).fill(9), {now: 1000});
+  const exported = store.export();
+  // While upload of revision 1 is in flight, a tiny global settings write bumps revision to 2
+  store.write("sys.bin", new Uint8Array([1, 2, 3]), {now: 1200});
+  // Upload finishes and acknowledges revision 1
+  store.acknowledge(exported.revision);
+  // Must NOT immediately trigger another savePoint sync; respects 30s throttle instead
+  assert.equal(store.status(1250).changed, false);
+  assert.equal(store.status(32000).changed, true);
+});

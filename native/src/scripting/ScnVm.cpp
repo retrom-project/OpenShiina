@@ -309,6 +309,65 @@ std::optional<int> ScnVm::PeCharacteristics(const openshiina::Bytes& exe)
     return int(LittleEndian::ToUInt16(&exe[size_t(pe) + 22]));
 }
 
+bool ScnVm::IsDisplaySurface(int address)
+{
+    uint32_t target = uint32_t(address);
+    for (int idx = 0; idx < 2; idx++)
+    {
+        int pixels = SurfaceField(idx, 2);
+        int height = SurfaceField(idx, 8);
+        int pitch = SurfaceField(idx, 10);
+        if (pixels == 0 || height <= 0 || pitch <= 0)
+            continue;
+        uint64_t start = uint32_t(pixels);
+        uint64_t end = start + uint64_t(height) * uint64_t(pitch);
+        if (uint64_t(target) >= start && uint64_t(target) < end)
+            return true;
+    }
+    return false;
+}
+
+void ScnVm::CaptureSaveThumbnailSource(int srcAddr, int srcStride, int srcBpp, int srcW, int srcH)
+{
+    int bytesPerPixel = srcBpp >> 3;
+    if (srcAddr == 0 || srcW <= 0 || srcH <= 0 || (bytesPerPixel != 3 && bytesPerPixel != 4))
+        return;
+    if (srcStride < srcW * bytesPerPixel || srcW > 4096 || srcH > 4096)
+        return;
+    openshiina::Bytes rgba(size_t(srcW) * size_t(srcH) * 4u);
+    openshiina::Bytes rowBuf(size_t(srcW) * size_t(bytesPerPixel));
+    int bright = 0;
+    int samples = 0;
+    int stepY = std::max(1, srcH / 32);
+    int stepX = std::max(1, srcW / 32);
+    for (int y = 0; y < srcH; y++)
+    {
+        ReadBytes(srcAddr + y * srcStride, rowBuf.data(), srcW * bytesPerPixel);
+        uint8_t* dst = rgba.data() + size_t(y) * size_t(srcW) * 4u;
+        const uint8_t* src = rowBuf.data();
+        bool sampleRow = (y % stepY) == 0;
+        for (int x = 0; x < srcW; x++, src += bytesPerPixel, dst += 4)
+        {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+            if (sampleRow && (x % stepX) == 0)
+            {
+                samples++;
+                if (int(dst[0]) + int(dst[1]) + int(dst[2]) > 24)
+                    bright++;
+            }
+        }
+    }
+    if (samples == 0 || bright * 100 < samples * 5)
+        return;
+    SaveThumbRgba = std::move(rgba);
+    SaveThumbWidth = srcW;
+    SaveThumbHeight = srcH;
+    SaveThumbEpoch++;
+}
+
 int ScnVm::Allocate(int bytes)
 {
     int at = TryAllocate(bytes);

@@ -623,6 +623,10 @@ bool ScnVm::Scale32(int dst, int dstPitch, int dl, int dt, int dr, int db, int s
         width = std::max(width, work.ColShape[2] + 1);
 
     int srcX = src + int(uint32_t(st) >> 4) * srcPitch + int(uint32_t(sl) >> 4) * 4;
+    if (st == 0 && sl == 0 && int(sw >> 4) >= ScreenWidth * 9 / 10 && int(sh >> 4) >= ScreenHeight * 9 / 10
+        && int(dw >> 4) >= 64 && int(dh >> 4) >= 48 && int(dw >> 4) * 2 <= ScreenWidth && int(dh >> 4) * 2 <= ScreenHeight
+        && srcPitch >= ScreenWidth * 4 && !IsDisplaySurface(dst))
+        CaptureSaveThumbnailSource(srcX, srcPitch, 32, ScreenWidth, ScreenHeight);
     int dstRow = dst + int(uint32_t(dt) >> 4) * dstPitch + int(uint32_t(dl) >> 4) * 4;
     int bytes = width * 4;
     // The first source row of every destination row

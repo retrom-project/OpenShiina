@@ -2278,6 +2278,7 @@ void ScnVm::RegisterText()
     // 0083 surface, text: draw the text over the next frames; the task waits (flag 8)
     Register(0x0083, [](ScnVm& vm, ScnContext& c, const ScnInstruction& i) {
         vm.MessagesSet++;
+        vm.GameplayTextEpoch++;
         c.TextSurface = vm.Value(c, i.Args[0]);
         int text = vm.Translated(vm.Value(c, i.Args[1]));
         int rec = vm.CurrentRecord(c);
@@ -2353,6 +2354,7 @@ void ScnVm::RegisterText()
     // 00A0 text: set the text and keep a snapshot of the record to redraw from
     Register(0x00A0, [](ScnVm& vm, ScnContext& c, const ScnInstruction& i) {
         vm.MessagesSet++;
+        vm.GameplayTextEpoch++;
         int text = vm.Translated(vm.Value(c, i.Args[0]));
         int rec = vm.CurrentRecord(c);
         vm.SetText(rec, -1, -1, text);
@@ -2380,6 +2382,7 @@ void ScnVm::RegisterText()
         int owner = vm.Value(c, i.Args[0]);
         int rec = vm.CurrentRecord(c);
         int snapshot = SnapshotRegion + c.TextRecord * SnapshotSize;
+        vm.GameplayTextEpoch++;
         vm.CopyMemory(rec, snapshot, RecordSize);
         size_t index = size_t(vm.G(rec, RIndex) % TextRecords);
         vm.m_lastKind[index] = ScnGaiji::Kind::None;

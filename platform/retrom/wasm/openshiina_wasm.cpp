@@ -611,6 +611,41 @@ EMSCRIPTEN_KEEPALIVE const uint8_t* osi_rgba_ptr()
     return g_rgbaFrame.empty() ? nullptr : g_rgbaFrame.data();
 }
 
+EMSCRIPTEN_KEEPALIVE int32_t osi_gameplay_epoch()
+{
+    return g_engine ? os_gameplay_epoch(g_engine) : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int32_t osi_save_thumb_epoch()
+{
+    int32_t w = 0, h = 0, epoch = 0;
+    if (!g_engine || !os_save_thumbnail(g_engine, &w, &h, &epoch))
+        return 0;
+    return epoch;
+}
+
+EMSCRIPTEN_KEEPALIVE int32_t osi_save_thumb_width()
+{
+    int32_t w = 0, h = 0, epoch = 0;
+    if (!g_engine || !os_save_thumbnail(g_engine, &w, &h, &epoch))
+        return 0;
+    return w;
+}
+
+EMSCRIPTEN_KEEPALIVE int32_t osi_save_thumb_height()
+{
+    int32_t w = 0, h = 0, epoch = 0;
+    if (!g_engine || !os_save_thumbnail(g_engine, &w, &h, &epoch))
+        return 0;
+    return h;
+}
+
+EMSCRIPTEN_KEEPALIVE const uint8_t* osi_save_thumb_rgba_ptr()
+{
+    int32_t w = 0, h = 0, epoch = 0;
+    return g_engine ? os_save_thumbnail(g_engine, &w, &h, &epoch) : nullptr;
+}
+
 EMSCRIPTEN_KEEPALIVE void osi_mix(float* samples, int32_t frames)
 {
     os_mix(g_engine, samples, frames);

@@ -1434,6 +1434,10 @@ void ScnVm::StretchCopy(int dst, int x, int y, int w, int h, int src, int sx, in
         return;
     int dw = SurfaceField(dst, 7), dh = SurfaceField(dst, 8), dp = SurfaceField(dst, 10), d0 = SurfaceField(dst, 2);
     int swid = SurfaceField(src, 7), shei = SurfaceField(src, 8), spitch = SurfaceField(src, 10), s0 = SurfaceField(src, 2);
+    if (dst != 0 && dst != 1 && sx == 0 && sy == 0 && sw >= ScreenWidth * 9 / 10 && sh >= ScreenHeight * 9 / 10
+        && std::abs(w) >= 64 && std::abs(h) >= 48 && std::abs(w) * 2 <= ScreenWidth && std::abs(h) * 2 <= ScreenHeight
+        && swid >= ScreenWidth && shei >= ScreenHeight)
+        CaptureSaveThumbnailSource(s0, spitch, 24, ScreenWidth, ScreenHeight);
     for (int row = 0; row < std::abs(h); row++)
     {
         int ty = y + row;
@@ -1481,6 +1485,10 @@ void ScnVm::SoftStretch(int dst, int dx, int dy, int dw, int dh, int src, int sx
     // destination, rows from the scaled source row (FUN_0041E180, quirks kept)
     if (dw == 0 || dh == 0)
         return;
+    if (dst != 0 && dst != 1 && sx == 0 && sy == 0 && sw >= ScreenWidth * 9 / 10 && sh >= ScreenHeight * 9 / 10
+        && std::abs(dw) >= 64 && std::abs(dh) >= 48 && std::abs(dw) * 2 <= ScreenWidth && std::abs(dh) * 2 <= ScreenHeight
+        && SurfaceField(src, 7) >= ScreenWidth && SurfaceField(src, 8) >= ScreenHeight)
+        CaptureSaveThumbnailSource(SurfaceField(src, 2), SurfaceField(src, 10), 24, ScreenWidth, ScreenHeight);
     int xstep = int((int64_t(sw) << 16) / dw), ystep = int((int64_t(sh) << 16) / dh);
     int width = SurfaceField(dst, 7);
     std::vector<int> table(size_t(std::max(width, 0)));

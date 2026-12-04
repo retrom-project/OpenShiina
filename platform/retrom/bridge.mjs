@@ -3,7 +3,7 @@
 import {attachInput} from "./input.mjs";
 import {openAudio} from "./audio.mjs";
 import {showEditBox, showMessageBox} from "./dialogs.mjs";
-import {isBlobLike, toErrorObject, toUint8ArrayView} from "./realm.mjs";
+import {SaveStatusSync, isBlobLike, toErrorObject, toUint8ArrayView} from "./realm.mjs";
 
 export const abi = "openshiina-host-v1";
 
@@ -63,7 +63,7 @@ export async function create(options) {
   let readyState = false;
   let nextId = 0;
   let frames = 0;
-  let status = {progress: false, revision: "0", changed: false};
+  const statusSync = new SaveStatusSync();
   const pending = new Map();
 
   const command = (type, values = {}) =>
@@ -196,7 +196,7 @@ export async function create(options) {
           }
         } else if (message.type === "started" || message.type === "status") {
           frames = message.frames;
-          status = {progress: message.progress, revision: message.revision, changed: message.changed};
+          statusSync.applyWorkerStatus(message);
           if (message.type === "started") {
             pending.get(0)?.resolve();
             pending.delete(0);
@@ -250,8 +250,11 @@ export async function create(options) {
 
     return {
       frames: () => frames,
-      status: () => status,
-      acknowledge: revision => notify("acknowledge", {revision}),
+      status: () => statusSync.status,
+      acknowledge: revision => {
+        const rev = statusSync.acknowledge(revision);
+        notify("acknowledge", {revision: rev});
+      },
       export: async () => {
         const result = await command("export");
         if (result && result.rgbaScreenshot) {

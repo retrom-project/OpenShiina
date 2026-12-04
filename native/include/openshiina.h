@@ -163,6 +163,13 @@ OS_API int32_t os_set(os_engine* engine, const char* setting, const char* value)
  * -1 for a name it does not know. */
 OS_API int32_t os_report(os_engine* engine, const char* what, char* buffer, int32_t size);
 
+/* Monotonic counter incremented when live gameplay dialogue is displayed or restored (0083/00A0/00A1). */
+OS_API int32_t os_gameplay_epoch(os_engine* engine);
+
+/* Full-resolution RGBA frame latched when the engine generically captures a save thumbnail;
+ * returns null if none has been captured yet. Valid until the next os_frame or os_destroy. */
+OS_API const uint8_t* os_save_thumbnail(os_engine* engine, int32_t* width, int32_t* height, int32_t* epoch);
+
 #ifdef __cplusplus
 }
 #endif
