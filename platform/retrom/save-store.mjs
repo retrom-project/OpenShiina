@@ -207,10 +207,12 @@ export class SaveStore {
 
     if (copy.length > 0) {
       if (dialogueAdvancedSinceInput) {
-        // Automatic write triggered right after dialogue advanced (rolling auto-continue/backlog
-        // or read-flag flush): never create a spurious savePoint or promote into slots/.
-        if (existing?.namespace !== "slots" && isExplicitSlotFilename(relative)) {
+        // Automatic write triggered as a side effect of dialogue advancing (rolling auto-continue
+        // / backlog / read-flag flush): never create a savePoint; any explicit-numbered file
+        // written during dialogue advance is a rolling auto buffer and belongs in global/.
+        if (isExplicitSlotFilename(relative)) {
           this.rollingAutoFiles.add(relative);
+          namespace = "global";
         }
       } else if (this.rollingAutoFiles.has(relative)) {
         // Previously identified rolling auto/continue buffer: keep coalesced in global/.

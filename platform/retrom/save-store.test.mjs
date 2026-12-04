@@ -211,4 +211,14 @@ test("Bug #6 repro: rolling auto/continue buffer written during dialogue advance
   assert.equal(afterRestore.namespace, "global");
   assert.equal(afterRestore.isSavePoint, false);
   assert.equal(restored.status(5000).changed, false);
+
+  // Bug #6b: even if an explicit-numbered auto file was once written with dialogueAdvanced=false,
+  // observing it later during dialogue advance demotes it cleanly to global/ + rollingAutoFiles.
+  const store2 = new SaveStore("digest-demote", null);
+  store2.markUserInteraction();
+  store2.write("game_save_103.bin", new Uint8Array(2048).fill(1), {dialogueAdvancedSinceInput: false, now: 1000});
+  const demoted = store2.write("game_save_103.bin", new Uint8Array(2048).fill(2), {dialogueAdvancedSinceInput: true, now: 2000});
+  assert.equal(demoted.namespace, "global");
+  assert.equal(demoted.isSavePoint, false);
+  assert.equal(store2.status(2000).progress, false);
 });

@@ -2238,6 +2238,7 @@ void ScnVm::StepTaskText(ScnContext& c)
     {
         c.Flags &= ~8;
         m_textWentOn = true;
+        GameplayTextEpoch++;
     }
 }
 

@@ -52,7 +52,7 @@ export class ScreenshotTracker {
     this.lastRenderedRgba = null;
     this.settleFrames = 0;
     this.pendingMenuFrames = 0;
-    this.pendingGameplayExit = false;
+    this.pendingGameplayExitFrames = 0;
     this.invalidatedThumbEpoch = 0;
   }
 
@@ -67,7 +67,7 @@ export class ScreenshotTracker {
     this.lastRenderedRgba = null;
     this.settleFrames = 0;
     this.pendingMenuFrames = 0;
-    this.pendingGameplayExit = false;
+    this.pendingGameplayExitFrames = 0;
   }
 
   /**
@@ -78,7 +78,13 @@ export class ScreenshotTracker {
    * - Inside a menu, never overwrites preMenuRgba.
    */
   onUserInput(isMenuTrigger = false) {
-    if (!this.inMenu && this.messagesSeen > 0) {
+    if (this.inMenu) {
+      // Clicking inside a menu (e.g. switching OPTION -> SAVE&LOAD tab) must never combine
+      // an earlier sample-text 0083 with the tab switch to falsely exit inMenu!
+      this.pendingGameplayExitFrames = 0;
+      return;
+    }
+    if (this.messagesSeen > 0) {
       if (this.settleFrames > 0 && this.lastGameplayRgba) {
         this.gameplayAnchorRgba = copyInto(this.gameplayAnchorRgba, this.lastGameplayRgba);
         this.settleFrames = 0;
@@ -116,21 +122,22 @@ export class ScreenshotTracker {
     if (this.inMenu) {
       if (gameplayAdvanced) {
         this.messagesSeen = gpEpoch;
-        this.pendingGameplayExit = true;
+        this.pendingGameplayExitFrames = 20;
       }
       const returnedToGameplay = Boolean(this.preMenuRgba && frameChangeFraction(this.preMenuRgba, rgba) < 0.18);
       // Only treat a gameplayEpoch increment as exiting the menu if the screen visually leaves
-      // the menu (e.g. Load Slot jumps/fades to another scene); UI status/slot text drawn via 0083
-      // while the Save Menu stays on screen must NOT wipe preMenuRgba or engineThumb!
+      // the menu within a short window (e.g. Load Slot jumps/fades to another scene); UI sample
+      // text or status text drawn via 0083 while the menu stays on screen expires cleanly and
+      // never wipes preMenuRgba or engineThumb on a later sub-tab switch (e.g. OPTION -> SAVE&LOAD).
       const leftMenuViaGameplay =
-        this.pendingGameplayExit && (!this.menuRgba || frameChangeFraction(this.menuRgba, rgba) >= 0.25);
+        this.pendingGameplayExitFrames > 0 && (!this.menuRgba || frameChangeFraction(this.menuRgba, rgba) >= 0.25);
 
       if (returnedToGameplay || leftMenuViaGameplay) {
         this.inMenu = false;
         this.preMenuRgba = null;
         this.menuRgba = null;
         this.pendingMenuFrames = 0;
-        this.pendingGameplayExit = false;
+        this.pendingGameplayExitFrames = 0;
         this.messagesSeen = Math.max(this.messagesSeen, gpEpoch);
         this.invalidatedThumbEpoch = Math.max(this.invalidatedThumbEpoch, thumbEpoch);
         this.settleFrames = leftMenuViaGameplay ? 30 : 0;
@@ -140,8 +147,11 @@ export class ScreenshotTracker {
         return;
       }
 
-      // Track the settled menu frame (after initial fade-in finishes), unless awaiting a load-exit fade.
-      if (!this.pendingGameplayExit && (!this.menuRgba || dirtyAreaRatio >= 0.45)) {
+      if (this.pendingGameplayExitFrames > 0) {
+        this.pendingGameplayExitFrames -= 1;
+      }
+      // Track the settled menu frame (including sub-tab switches), unless awaiting a load-exit fade.
+      if (this.pendingGameplayExitFrames === 0 && (!this.menuRgba || dirtyAreaRatio >= 0.45)) {
         this.menuRgba = copyInto(this.menuRgba, rgba);
       }
       this.lastRenderedRgba = copyInto(this.lastRenderedRgba, rgba);

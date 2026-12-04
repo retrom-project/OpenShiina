@@ -195,6 +195,7 @@ let cursorY = 0;
 const screenshotTracker = new ScreenshotTracker();
 let pendingSaveScreenshot = null; // { rgba: Uint8Array, width, height } | null
 let gameplayEpochAtLastInput = 0;
+let pendingSaveBatch = null; // { gpAtInput, gpAtWrite, framesLeft, shot } | null
 
 function captureCurrentRgbaCopy() {
   if (!wasm || width <= 0 || height <= 0) return null;
@@ -216,9 +217,8 @@ function readEngineSaveThumb() {
   return {epoch, width: tw, height: th, rgba: wasm.HEAPU8.subarray(ptr, ptr + byteLen)};
 }
 
-function latchScreenshotForSavePoint() {
+function captureCandidateScreenshot(gpEpoch) {
   const live = captureCurrentRgbaCopy();
-  const gpEpoch = wasm && typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
   const engineThumb = readEngineSaveThumb();
   const chosen = screenshotTracker.selectForSavePoint({
     liveRgba: live,
@@ -227,9 +227,7 @@ function latchScreenshotForSavePoint() {
     gameplayEpoch: gpEpoch,
     engineThumb,
   });
-  if (chosen) {
-    pendingSaveScreenshot = {rgba: chosen.rgba, width: chosen.width, height: chosen.height};
-  }
+  return chosen ? {rgba: chosen.rgba, width: chosen.width, height: chosen.height, source: chosen.source} : null;
 }
 
 function pushStatus(type = "status", force = false) {
@@ -257,12 +255,41 @@ function pushStatus(type = "status", force = false) {
   });
 }
 
-function syncWasmSavesIntoStore(changedHintName = null) {
+function scheduleSaveWrite() {
+  if (!wasm || !saveStore) return;
+  const curGp = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
+  const shot = captureCandidateScreenshot(curGp);
+  if (!pendingSaveBatch) {
+    pendingSaveBatch = {
+      gpAtInput: gameplayEpochAtLastInput,
+      gpAtWrite: curGp,
+      framesLeft: 8,
+      shot,
+    };
+  } else {
+    pendingSaveBatch.framesLeft = Math.max(pendingSaveBatch.framesLeft, 4);
+    if (shot && (!pendingSaveBatch.shot || shot.source === "engine-thumbnail")) {
+      pendingSaveBatch.shot = shot;
+    }
+  }
+}
+
+function flushPendingSaveBatch(forceSyncEvenIfEmpty = false) {
+  if (!wasm || !saveStore) return;
+  if (!pendingSaveBatch && !forceSyncEvenIfEmpty) return;
+  const batch = pendingSaveBatch;
+  pendingSaveBatch = null;
+  const currentGp = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
+  const dialogueAdvancedSinceInput = batch
+    ? currentGp > batch.gpAtInput || currentGp > batch.gpAtWrite
+    : currentGp > gameplayEpochAtLastInput;
+  syncWasmSavesIntoStore(dialogueAdvancedSinceInput, batch?.shot || null, Boolean(batch));
+}
+
+function syncWasmSavesIntoStore(dialogueAdvancedSinceInput = false, preCapturedShot = null, fromEvent = false) {
   if (!wasm || !saveStore) return;
   const count = wasm._osi_save_count();
   const present = new Set();
-  const currentGp = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
-  const dialogueAdvancedSinceInput = currentGp > gameplayEpochAtLastInput;
   let anySavePoint = false;
   for (let i = 0; i < count; i += 1) {
     const pathPtr = wasm._osi_save_path(i);
@@ -282,9 +309,14 @@ function syncWasmSavesIntoStore(changedHintName = null) {
     }
   }
   if (anySavePoint) {
-    latchScreenshotForSavePoint();
+    const chosen =
+      preCapturedShot ||
+      captureCandidateScreenshot(typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0);
+    if (chosen) {
+      pendingSaveScreenshot = {rgba: chosen.rgba, width: chosen.width, height: chosen.height};
+    }
     pushStatus("status", true);
-  } else if (changedHintName) {
+  } else if (fromEvent) {
     pushStatus("status", false);
   }
 }
@@ -397,6 +429,7 @@ function handleInput(input) {
     cursorY = input.y | 0;
     const pt = makePointLParam(cursorX, cursorY);
     if (input.pressed) {
+      flushPendingSaveBatch();
       saveStore?.markUserInteraction();
       gameplayEpochAtLastInput = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
       screenshotTracker.onUserInput(input.button === 2);
@@ -414,6 +447,7 @@ function handleInput(input) {
     return;
   }
   if (input.kind === "wheel") {
+    flushPendingSaveBatch();
     saveStore?.markUserInteraction();
     gameplayEpochAtLastInput = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
     screenshotTracker.onUserInput(false);
@@ -427,6 +461,7 @@ function handleInput(input) {
     if (!mapped) return;
     const [vk, scan] = mapped;
     if (input.pressed) {
+      flushPendingSaveBatch();
       saveStore?.markUserInteraction();
       gameplayEpochAtLastInput = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
       screenshotTracker.onUserInput(vk === 0x1b);
@@ -466,8 +501,15 @@ function tick() {
     }
     frames += 1;
     presentFrame(false);
+    if (pendingSaveBatch) {
+      pendingSaveBatch.framesLeft -= 1;
+      if (pendingSaveBatch.framesLeft <= 0 || rc === 0) {
+        flushPendingSaveBatch();
+      }
+    }
     pushStatus("status", false);
     if (rc === 0) {
+      flushPendingSaveBatch();
       running = false;
       ended = true;
       pushStatus("status", true);
@@ -542,8 +584,8 @@ async function startEngine(msg) {
       const len = Atomics.load(dialogState, 2);
       return textDecoder.decode(dialogText.slice(0, len));
     },
-    onSaveEvent: name => {
-      syncWasmSavesIntoStore(name);
+    onSaveEvent: () => {
+      scheduleSaveWrite();
     },
   };
 
@@ -667,7 +709,7 @@ self.onmessage = async event => {
       return;
     }
     if (msg.type === "export") {
-      syncWasmSavesIntoStore();
+      flushPendingSaveBatch(true);
       const needsShot = saveStore.hasUnexportedSavePoint();
       let shotBlob = null;
       let rgbaTransfer = null;

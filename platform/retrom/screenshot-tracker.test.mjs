@@ -161,3 +161,57 @@ test("Bug #5 repro: multi-frame fade-in Save Menu and in-menu 0083 status text k
   tracker.onFrame(loadedScene, w, h, 1.0, 6, 0, true);
   assert.equal(tracker.inMenu, false);
 });
+
+test("Bug #5b repro: OPTION sample text (0083) followed by SAVE&LOAD tab switch keeps gameplay shot and engineThumb", () => {
+  const tracker = new ScreenshotTracker();
+  const w = 64;
+  const h = 48;
+  const gameplay = solidFrame(w, h, 45, 95, 200);
+  const optionTab = solidFrame(w, h, 20, 35, 60);
+  const saveLoadTab = solidFrame(w, h, 180, 185, 210);
+  const confirmModal = solidFrame(w, h, 220, 210, 160);
+
+  // Live gameplay
+  tracker.onFrame(gameplay, w, h, 1.0, 10, 0, true);
+  tracker.onUserInput(false);
+
+  // Enter OPTION (SYSTEM SETTING) menu; engine captures gameplay thumbnail (epoch 1)
+  tracker.onFrame(optionTab, w, h, 1.0, 10, 1, true);
+  assert.equal(tracker.inMenu, true);
+
+  // SYSTEM SETTING sample text box triggers 0083 (gameplayEpoch 10 -> 11) while OPTION stays on screen
+  const optionWithSampleText = optionTab.slice();
+  for (let i = 0; i < 40 * 4; i += 4) optionWithSampleText[i] = 240;
+  tracker.onFrame(optionWithSampleText, w, h, 0.08, 11, 1, true);
+  assert.equal(tracker.inMenu, true);
+
+  // User clicks SAVE&LOAD tab (onUserInput clears stale pendingGameplayExitFrames!)
+  tracker.onUserInput(false);
+  tracker.onFrame(saveLoadTab, w, h, 1.0, 11, 1, true);
+  assert.equal(tracker.inMenu, true);
+
+  // User clicks Slot 1 -> confirm modal overlays -> clicks YES -> Save writes!
+  tracker.onUserInput(false);
+  tracker.onFrame(confirmModal, w, h, 0.6, 11, 1, true);
+  assert.equal(tracker.inMenu, true);
+
+  const pickedWithThumb = tracker.selectForSavePoint({
+    liveRgba: confirmModal,
+    width: w,
+    height: h,
+    gameplayEpoch: 11,
+    engineThumb: {rgba: gameplay, width: w, height: h, epoch: 1},
+  });
+  assert.equal(pickedWithThumb.source, "engine-thumbnail");
+  assert.equal(pickedWithThumb.rgba[0], 45);
+
+  const pickedWithoutThumb = tracker.selectForSavePoint({
+    liveRgba: confirmModal,
+    width: w,
+    height: h,
+    gameplayEpoch: 11,
+    engineThumb: null,
+  });
+  assert.equal(pickedWithoutThumb.source, "pre-menu");
+  assert.equal(pickedWithoutThumb.rgba[0], 45);
+});
