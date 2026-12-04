@@ -1,6 +1,7 @@
 // Generic gameplay screenshot tracker for OpenShiina save points (GPL-3.0-or-later).
-// Zero per-game rules: combines engine-level thumbnail capture (ThumbnailAt / whole-screen downscale),
-// live dialogue epoch (0083/00A0/00A1), and non-expiring pre-menu gameplay state tracking.
+// Zero per-game rules: combines engine-level full-res thumbnail capture, live dialogue epoch
+// (0083/00A0/00A1), and cumulative-anchor pre-menu state tracking (handles instant AND multi-frame
+// fade-in Save Menus as well as Save Menu UI status text).
 
 export function isFrameVisuallyNonBlank(rgba) {
   if (!rgba || rgba.length < 16) return false;
@@ -45,9 +46,13 @@ export class ScreenshotTracker {
     this.messagesSeen = 0;
     this.inMenu = false;
     this.preMenuRgba = null;
+    this.menuRgba = null;
+    this.gameplayAnchorRgba = null;
     this.lastGameplayRgba = null;
     this.lastRenderedRgba = null;
+    this.settleFrames = 0;
     this.pendingMenuFrames = 0;
+    this.pendingGameplayExit = false;
     this.invalidatedThumbEpoch = 0;
   }
 
@@ -56,20 +61,36 @@ export class ScreenshotTracker {
     this.height = height;
     this.inMenu = false;
     this.preMenuRgba = null;
+    this.menuRgba = null;
+    this.gameplayAnchorRgba = null;
     this.lastGameplayRgba = null;
     this.lastRenderedRgba = null;
+    this.settleFrames = 0;
     this.pendingMenuFrames = 0;
+    this.pendingGameplayExit = false;
   }
 
   /**
-   * Called on Right-Click down or Escape key down.
-   * Only arms a menu-entry latch when currently in live gameplay; never overwrites
-   * an already-latched pre-menu gameplay frame when right-clicking inside a menu.
+   * Called on user pointer/key press.
+   * - In live gameplay, freezes the current gameplay frame as the anchor so a subsequent
+   *   multi-frame Save Menu fade-in is measured against the crisp pre-fade gameplay scene.
+   * - Arms menu-trigger detection on right-click / Escape when not already in a menu.
+   * - Inside a menu, never overwrites preMenuRgba.
    */
-  onMenuTrigger() {
+  onUserInput(isMenuTrigger = false) {
     if (!this.inMenu && this.messagesSeen > 0) {
-      this.pendingMenuFrames = 15;
+      if (this.settleFrames > 0 && this.lastGameplayRgba) {
+        this.gameplayAnchorRgba = copyInto(this.gameplayAnchorRgba, this.lastGameplayRgba);
+        this.settleFrames = 0;
+      }
+      if (isMenuTrigger) {
+        this.pendingMenuFrames = 20;
+      }
     }
+  }
+
+  onMenuTrigger() {
+    this.onUserInput(true);
   }
 
   /**
@@ -85,47 +106,70 @@ export class ScreenshotTracker {
     const gpEpoch = gameplayEpoch | 0;
     const thumbEpoch = saveThumbEpoch | 0;
     const gameplayAdvanced = gpEpoch > this.messagesSeen;
-    if (gameplayAdvanced) {
-      this.messagesSeen = gpEpoch;
-      this.inMenu = false;
-      this.preMenuRgba = null;
-      this.pendingMenuFrames = 0;
-      this.invalidatedThumbEpoch = Math.max(this.invalidatedThumbEpoch, thumbEpoch);
-    }
 
     if (!isFrameVisuallyNonBlank(rgba)) {
       if (this.pendingMenuFrames > 0) this.pendingMenuFrames -= 1;
+      if (this.settleFrames > 0) this.settleFrames -= 1;
       return;
     }
 
+    if (this.inMenu) {
+      if (gameplayAdvanced) {
+        this.messagesSeen = gpEpoch;
+        this.pendingGameplayExit = true;
+      }
+      const returnedToGameplay = Boolean(this.preMenuRgba && frameChangeFraction(this.preMenuRgba, rgba) < 0.18);
+      // Only treat a gameplayEpoch increment as exiting the menu if the screen visually leaves
+      // the menu (e.g. Load Slot jumps/fades to another scene); UI status/slot text drawn via 0083
+      // while the Save Menu stays on screen must NOT wipe preMenuRgba or engineThumb!
+      const leftMenuViaGameplay =
+        this.pendingGameplayExit && (!this.menuRgba || frameChangeFraction(this.menuRgba, rgba) >= 0.25);
+
+      if (returnedToGameplay || leftMenuViaGameplay) {
+        this.inMenu = false;
+        this.preMenuRgba = null;
+        this.menuRgba = null;
+        this.pendingMenuFrames = 0;
+        this.pendingGameplayExit = false;
+        this.messagesSeen = Math.max(this.messagesSeen, gpEpoch);
+        this.invalidatedThumbEpoch = Math.max(this.invalidatedThumbEpoch, thumbEpoch);
+        this.settleFrames = leftMenuViaGameplay ? 30 : 0;
+        this.gameplayAnchorRgba = copyInto(this.gameplayAnchorRgba, rgba);
+        this.lastGameplayRgba = copyInto(this.lastGameplayRgba, rgba);
+        this.lastRenderedRgba = copyInto(this.lastRenderedRgba, rgba);
+        return;
+      }
+
+      // Track the settled menu frame (after initial fade-in finishes), unless awaiting a load-exit fade.
+      if (!this.pendingGameplayExit && (!this.menuRgba || dirtyAreaRatio >= 0.45)) {
+        this.menuRgba = copyInto(this.menuRgba, rgba);
+      }
+      this.lastRenderedRgba = copyInto(this.lastRenderedRgba, rgba);
+      return;
+    }
+
+    // Currently NOT in menu (live gameplay or pre-gameplay title/load screens where messagesSeen === 0).
     if (gameplayAdvanced) {
+      this.messagesSeen = gpEpoch;
+      this.pendingMenuFrames = 0;
+      this.settleFrames = 30;
+      this.invalidatedThumbEpoch = Math.max(this.invalidatedThumbEpoch, thumbEpoch);
+      this.gameplayAnchorRgba = copyInto(this.gameplayAnchorRgba, rgba);
       this.lastGameplayRgba = copyInto(this.lastGameplayRgba, rgba);
       this.lastRenderedRgba = copyInto(this.lastRenderedRgba, rgba);
       return;
     }
 
-    if (this.inMenu) {
-      // Returning to the pre-menu gameplay frame exits menu state cleanly.
-      if (this.preMenuRgba && frameChangeFraction(this.preMenuRgba, rgba) < 0.18) {
-        this.inMenu = false;
-        this.preMenuRgba = null;
-        this.pendingMenuFrames = 0;
-        this.invalidatedThumbEpoch = Math.max(this.invalidatedThumbEpoch, thumbEpoch);
-        this.lastGameplayRgba = copyInto(this.lastGameplayRgba, rgba);
-      }
-      // Stay pinned on preMenuRgba indefinitely while browsing Save Menu pages/slots.
-      this.lastRenderedRgba = copyInto(this.lastRenderedRgba, rgba);
-      return;
-    }
-
-    // Currently in live gameplay (or pre-gameplay title/load screens where messagesSeen === 0).
-    if (this.messagesSeen > 0 && hasUserInteraction && this.lastRenderedRgba) {
-      const frac = frameChangeFraction(this.lastRenderedRgba, rgba);
-      const triggeredMenu = this.pendingMenuFrames > 0 && frac >= 0.12;
-      const suddenScreenMenu = dirtyAreaRatio >= 0.5 && frac >= 0.35;
-      if (triggeredMenu || suddenScreenMenu) {
+    if (this.messagesSeen > 0 && hasUserInteraction && this.gameplayAnchorRgba) {
+      const stepFrac = this.lastRenderedRgba ? frameChangeFraction(this.lastRenderedRgba, rgba) : 0;
+      const anchorFrac = frameChangeFraction(this.gameplayAnchorRgba, rgba);
+      const triggeredMenu = this.pendingMenuFrames > 0 && (stepFrac >= 0.12 || anchorFrac >= 0.15);
+      const fadedIntoMenu = this.settleFrames === 0 && anchorFrac >= 0.3;
+      const suddenScreenMenu = dirtyAreaRatio >= 0.5 && stepFrac >= 0.35;
+      if (triggeredMenu || fadedIntoMenu || suddenScreenMenu) {
         this.inMenu = true;
-        this.preMenuRgba = (this.lastGameplayRgba || this.lastRenderedRgba).slice();
+        this.preMenuRgba = this.gameplayAnchorRgba.slice();
+        this.menuRgba = rgba.slice();
         this.pendingMenuFrames = 0;
         this.lastRenderedRgba = copyInto(this.lastRenderedRgba, rgba);
         return;
@@ -137,6 +181,12 @@ export class ScreenshotTracker {
     }
     if (this.messagesSeen > 0) {
       this.lastGameplayRgba = copyInto(this.lastGameplayRgba, rgba);
+      if (this.settleFrames > 0) {
+        this.settleFrames -= 1;
+        this.gameplayAnchorRgba = copyInto(this.gameplayAnchorRgba, rgba);
+      } else if (!this.gameplayAnchorRgba) {
+        this.gameplayAnchorRgba = copyInto(this.gameplayAnchorRgba, rgba);
+      }
     }
     this.lastRenderedRgba = copyInto(this.lastRenderedRgba, rgba);
   }
@@ -146,11 +196,8 @@ export class ScreenshotTracker {
    */
   selectForSavePoint({liveRgba, width, height, gameplayEpoch = this.messagesSeen, engineThumb = null}) {
     const gpEpoch = gameplayEpoch | 0;
-    if (gpEpoch > this.messagesSeen) {
-      // Dialogue advanced or restored (e.g. post-Load) before the next presentFrame().
+    if (gpEpoch > this.messagesSeen && !this.inMenu) {
       this.messagesSeen = gpEpoch;
-      this.inMenu = false;
-      this.preMenuRgba = null;
       this.pendingMenuFrames = 0;
     }
 
@@ -171,7 +218,7 @@ export class ScreenshotTracker {
       };
     }
 
-    // Priority 2: Pre-menu gameplay frame latched when entering the Save Menu (never expires on timer).
+    // Priority 2: Pre-menu gameplay frame latched before the Save Menu opened/faded in.
     if (this.inMenu && this.preMenuRgba && this.width > 0 && this.height > 0 && isFrameVisuallyNonBlank(this.preMenuRgba)) {
       return {
         rgba: this.preMenuRgba.slice(),

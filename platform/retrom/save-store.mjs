@@ -115,6 +115,9 @@ export class SaveStore {
     // Map<relativePath, { namespace: "slots" | "global", bytes: Uint8Array, encoded: string | null }>
     // Storing strictly by relativePath structurally guarantees no <rel> can exist in both namespaces.
     this.entries = new Map();
+    // Explicit-numbered files observed being written automatically as a side effect of dialogue
+    // advancement (rolling auto-resume/backlog buffers) stay in "global/" and never spam savePoints.
+    this.rollingAutoFiles = new Set();
     this.revision = 0;
     this.acknowledged = 0;
     this.savePoint = 0;
@@ -152,6 +155,9 @@ export class SaveStore {
       }
       const bytes = base64ToBytes(entry.data);
       this.entries.set(relative, {namespace, bytes, encoded: entry.data});
+      if (namespace === "global" && isExplicitSlotFilename(relative)) {
+        this.rollingAutoFiles.add(relative);
+      }
     }
     this.checkLimits();
   }
@@ -186,6 +192,7 @@ export class SaveStore {
     const relative = normalizeRelativePath(rawPath);
     const now = options.now ?? Date.now();
     const userInteracted = options.userInteracted ?? this.hasUserInteraction;
+    const dialogueAdvancedSinceInput = Boolean(options.dialogueAdvancedSinceInput);
     const view = toUint8ArrayView(bytes);
     const copy = view ? view.slice() : new Uint8Array(bytes);
 
@@ -199,7 +206,16 @@ export class SaveStore {
     let isSavePoint = false;
 
     if (copy.length > 0) {
-      if (isExplicitSlotFilename(relative)) {
+      if (dialogueAdvancedSinceInput) {
+        // Automatic write triggered right after dialogue advanced (rolling auto-continue/backlog
+        // or read-flag flush): never create a spurious savePoint or promote into slots/.
+        if (existing?.namespace !== "slots" && isExplicitSlotFilename(relative)) {
+          this.rollingAutoFiles.add(relative);
+        }
+      } else if (this.rollingAutoFiles.has(relative)) {
+        // Previously identified rolling auto/continue buffer: keep coalesced in global/.
+        namespace = "global";
+      } else if (isExplicitSlotFilename(relative)) {
         namespace = "slots";
         isSavePoint = userInteracted || Boolean(existing);
       } else if (!isGlobalOnlyFilename(relative)) {

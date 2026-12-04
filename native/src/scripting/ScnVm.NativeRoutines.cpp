@@ -1656,7 +1656,7 @@ void ScnVm::ThumbnailAt(ScnContext& c, const ScnNativeArgs& a, int block, int co
         return;
     }
     if (columns * block >= ScreenWidth * 3 / 4 && rows * block >= ScreenHeight * 3 / 4 && stride >= ScreenWidth * 3)
-        CaptureSaveThumbnailSource(src, stride, 24, ScreenWidth, ScreenHeight);
+        CaptureSaveThumbnailSource(src, stride, 24, std::min(ScreenWidth, columns * block), std::min(ScreenHeight, rows * block));
     auto picture = ReadBytes(src, stride * (inRows - 1) + columns * block * 3);
     // Rows apart: the bytes between them stay as they are
     openshiina::Bytes output = dstStride == rowBytes ? openshiina::Bytes(static_cast<size_t>(outBytes)) : ReadBytes(dst, outBytes);

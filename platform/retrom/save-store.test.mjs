@@ -153,3 +153,62 @@ test("mid-upload non-savePoint write does not cause duplicate immediate sync aft
   assert.equal(store.status(1250).changed, false);
   assert.equal(store.status(32000).changed, true);
 });
+
+test("Bug #6 repro: rolling auto/continue buffer written during dialogue advance stays in global and never spams saves", () => {
+  const store = new SaveStore("digest-sjs", null);
+  store.markUserInteraction();
+
+  // Dialogue advances (0083 ran since user click): game automatically writes rolling continue + system files
+  const autoBuf1 = new Uint8Array(4096).fill(0x22);
+  const sysBuf1 = new Uint8Array(2048).fill(0x11);
+  const r1 = store.write("game_save_103.bin", autoBuf1, {dialogueAdvancedSinceInput: true, now: 1000});
+  const r2 = store.write("game_save.bin", sysBuf1, {dialogueAdvancedSinceInput: true, now: 1000});
+  assert.equal(r1.namespace, "global");
+  assert.equal(r1.isSavePoint, false);
+  assert.equal(r2.namespace, "global");
+  assert.equal(r2.isSavePoint, false);
+  assert.equal(store.status(1000).progress, false);
+  assert.equal(store.status(1000).changed, false);
+
+  // Subsequent dialogue clicks rewrite rolling buffer + tiny system header -> STILL 0 progress, 0 uploads!
+  const autoBuf2 = new Uint8Array(4096).fill(0x33);
+  const sysBuf2 = sysBuf1.slice();
+  sysBuf2[0] = 0x99;
+  store.write("game_save_103.bin", autoBuf2, {dialogueAdvancedSinceInput: true, now: 2000});
+  store.write("game_save.bin", sysBuf2, {dialogueAdvancedSinceInput: true, now: 2000});
+  assert.equal(store.status(2000).progress, false);
+
+  // Opening/closing menu tweaks rolling buffer + system file without dialogue advancing -> STILL 0 uploads!
+  const autoBuf3 = autoBuf2.slice();
+  autoBuf3[10] ^= 0xff;
+  store.write("game_save_103.bin", autoBuf3, {dialogueAdvancedSinceInput: false, now: 3000});
+  store.write("game_save.bin", sysBuf2, {dialogueAdvancedSinceInput: false, now: 3000});
+  assert.equal(store.status(3000).progress, false);
+
+  // Explicit player Save to Slot 1 (dialogue did NOT advance since click!) -> promotes ONLY slot 001 to slots/
+  const slot1 = new Uint8Array(4096).fill(0x77);
+  const rSlot = store.write("game_save_001.bin", slot1, {dialogueAdvancedSinceInput: false, now: 4000});
+  assert.equal(rSlot.namespace, "slots");
+  assert.equal(rSlot.isSavePoint, true);
+  assert.equal(store.status(4000).progress, true);
+  assert.equal(store.status(4000).changed, true);
+
+  const exported = store.export();
+  assert.deepEqual(
+    exported.snapshot.files.map(f => f.path),
+    ["global/game_save.bin", "global/game_save_103.bin", "slots/game_save_001.bin"],
+  );
+  store.acknowledge(exported.revision);
+  assert.equal(store.status(4100).changed, false);
+
+  // After restore on New Launch, restored global/game_save_103.bin remains rolling-auto and never spams!
+  const restored = new SaveStore("digest-sjs", exported.snapshot);
+  restored.markUserInteraction();
+  const afterRestore = restored.write("game_save_103.bin", new Uint8Array(4096).fill(0x44), {
+    dialogueAdvancedSinceInput: false,
+    now: 5000,
+  });
+  assert.equal(afterRestore.namespace, "global");
+  assert.equal(afterRestore.isSavePoint, false);
+  assert.equal(restored.status(5000).changed, false);
+});

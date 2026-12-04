@@ -191,9 +191,10 @@ let cursorY = 0;
 
 // Generic gameplay screenshot tracker (zero per-game logic):
 // Combines engine full-res save-thumbnail source latch, live dialogue epoch (0083/00A0/00A1),
-// and non-expiring pre-menu gameplay frame tracking.
+// and cumulative-anchor pre-menu gameplay frame tracking.
 const screenshotTracker = new ScreenshotTracker();
 let pendingSaveScreenshot = null; // { rgba: Uint8Array, width, height } | null
+let gameplayEpochAtLastInput = 0;
 
 function captureCurrentRgbaCopy() {
   if (!wasm || width <= 0 || height <= 0) return null;
@@ -260,6 +261,8 @@ function syncWasmSavesIntoStore(changedHintName = null) {
   if (!wasm || !saveStore) return;
   const count = wasm._osi_save_count();
   const present = new Set();
+  const currentGp = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
+  const dialogueAdvancedSinceInput = currentGp > gameplayEpochAtLastInput;
   let anySavePoint = false;
   for (let i = 0; i < count; i += 1) {
     const pathPtr = wasm._osi_save_path(i);
@@ -269,7 +272,7 @@ function syncWasmSavesIntoStore(changedHintName = null) {
     if (!rel) continue;
     present.add(rel);
     const bytes = size > 0 && dataPtr ? wasm.HEAPU8.subarray(dataPtr, dataPtr + size) : new Uint8Array(0);
-    const res = saveStore.write(rel, bytes);
+    const res = saveStore.write(rel, bytes, {dialogueAdvancedSinceInput});
     if (res.isSavePoint) anySavePoint = true;
   }
   // Remove any deleted save files no longer present in WASM VFS
@@ -395,10 +398,8 @@ function handleInput(input) {
     const pt = makePointLParam(cursorX, cursorY);
     if (input.pressed) {
       saveStore?.markUserInteraction();
-      // Right-click commonly opens in-game Save/Load/System menu when in live gameplay.
-      if (input.button === 2) {
-        screenshotTracker.onMenuTrigger();
-      }
+      gameplayEpochAtLastInput = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
+      screenshotTracker.onUserInput(input.button === 2);
     }
     if (input.button === 0) {
       heldButtons = input.pressed ? heldButtons | 1 : heldButtons & ~1;
@@ -414,6 +415,8 @@ function handleInput(input) {
   }
   if (input.kind === "wheel") {
     saveStore?.markUserInteraction();
+    gameplayEpochAtLastInput = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
+    screenshotTracker.onUserInput(false);
     const delta = input.deltaY < 0 ? 120 : -120;
     const wp = ((delta << 16) | (heldButtons & 0xffff)) | 0;
     wasm._osi_message(WM_MOUSEWHEEL, wp, makePointLParam(cursorX, cursorY));
@@ -425,9 +428,8 @@ function handleInput(input) {
     const [vk, scan] = mapped;
     if (input.pressed) {
       saveStore?.markUserInteraction();
-      if (vk === 0x1b) {
-        screenshotTracker.onMenuTrigger();
-      }
+      gameplayEpochAtLastInput = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
+      screenshotTracker.onUserInput(vk === 0x1b);
       heldKeys.set(vk, scan);
     } else {
       heldKeys.delete(vk);

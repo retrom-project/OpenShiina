@@ -112,3 +112,52 @@ test("Engine full-resolution thumbnail latch takes priority and invalidates when
   assert.equal(picked2.rgba[1], 200);
   assert.equal(picked2.rgba[2], 150);
 });
+
+test("Bug #5 repro: multi-frame fade-in Save Menu and in-menu 0083 status text keep crisp pre-fade gameplay shot", () => {
+  const tracker = new ScreenshotTracker();
+  const w = 64;
+  const h = 48;
+  const gameplay = solidFrame(w, h, 30, 140, 220);
+  const saveMenu = solidFrame(w, h, 240, 235, 230);
+
+  // Gameplay settled
+  tracker.onFrame(gameplay, w, h, 1.0, 4, 0, true);
+  // User clicks toolbar SAVE button (locks gameplayAnchorRgba immediately)
+  tracker.onUserInput(false);
+
+  // Save Menu fades in gradually over 15 frames (small per-frame delta, large cumulative delta vs gameplay!)
+  for (let step = 1; step <= 15; step += 1) {
+    const alpha = step / 15;
+    const blended = solidFrame(
+      w,
+      h,
+      Math.round(30 * (1 - alpha) + 240 * alpha),
+      Math.round(140 * (1 - alpha) + 235 * alpha),
+      Math.round(220 * (1 - alpha) + 230 * alpha),
+    );
+    tracker.onFrame(blended, w, h, 1.0, 4, 0, true);
+  }
+  assert.equal(tracker.inMenu, true);
+
+  // Game draws Save Menu status/slot text via 0083 (gameplayEpoch increments 4 -> 5 while Save Menu stays on screen!)
+  const saveMenuWithTooltip = saveMenu.slice();
+  for (let i = 0; i < 64 * 4; i += 4) {
+    saveMenuWithTooltip[i] = 20;
+    saveMenuWithTooltip[i + 1] = 20;
+    saveMenuWithTooltip[i + 2] = 20;
+  }
+  tracker.onFrame(saveMenuWithTooltip, w, h, 0.08, 5, 0, true);
+  assert.equal(tracker.inMenu, true);
+
+  // Saving Slot 1 MUST capture crisp pre-fade gameplay, NOT the faded Save Menu!
+  const picked = tracker.selectForSavePoint({liveRgba: saveMenuWithTooltip, width: w, height: h, gameplayEpoch: 5});
+  assert.equal(picked.source, "pre-menu");
+  assert.equal(picked.rgba[0], 30);
+  assert.equal(picked.rgba[1], 140);
+  assert.equal(picked.rgba[2], 220);
+
+  // Loading a save jumps to a completely different gameplay scene AND increments gameplayEpoch -> exits menu cleanly
+  const loadedScene = solidFrame(w, h, 180, 60, 120);
+  tracker.onFrame(loadedScene, w, h, 1.0, 6, 0, true);
+  assert.equal(tracker.inMenu, false);
+});
