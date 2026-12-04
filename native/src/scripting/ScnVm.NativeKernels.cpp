@@ -388,9 +388,9 @@ void ScnVm::EnlargeMovie(ScnContext& c, const ScnNativeArgs& a)
         {
             const uint8_t* top = Bytes(src + 2 * y * Pitch, Pairs * 6);
             const uint8_t* bottom = Bytes(src + (2 * y + 1) * Pitch, Pairs * 6);
-            uint8_t* r0 = Bytes(dst + 3 * y * Pitch, Pitch);
-            uint8_t* r1 = Bytes(dst + (3 * y + 1) * Pitch, Pitch);
-            uint8_t* r2 = Bytes(dst + (3 * y + 2) * Pitch, Pitch);
+            uint8_t* r0 = Bytes(dst + 3 * y * Pitch, 3 * Pitch);
+            uint8_t* r1 = r0 + Pitch;
+            uint8_t* r2 = r0 + 2 * Pitch;
             for (int i = 0, o = 0; i < Pairs * 6; i += 6, o += 9)
                 for (int k = 0; k < 3; k++)
                 {

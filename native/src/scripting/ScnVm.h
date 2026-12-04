@@ -139,12 +139,37 @@ public:
 
     // ---- Memory (ScnVm.cs) ----
 
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    uint8_t ReadByte(int address) { return *m_memory->ReadAt(uint32_t(address)); }
+    void WriteByte(int address, uint8_t value)
+    {
+        if (value == 0 && m_memory->IsUncommittedZero(uint32_t(address), 1))
+            return;
+        *At(address) = value;
+    }
+    uint16_t Read16(int address) { uint16_t v; std::memcpy(&v, m_memory->ReadAt(uint32_t(address)), 2); return v; }
+    void Write16(int address, int value)
+    {
+        uint16_t v = uint16_t(value);
+        if (v == 0 && m_memory->IsUncommittedZero(uint32_t(address), 2))
+            return;
+        std::memcpy(At(address), &v, 2);
+    }
+    int Read32(int address) { int v; std::memcpy(&v, m_memory->ReadAt(uint32_t(address)), 4); return v; }
+    void Write32(int address, int value)
+    {
+        if (value == 0 && m_memory->IsUncommittedZero(uint32_t(address), 4))
+            return;
+        std::memcpy(At(address), &value, 4);
+    }
+#else
     uint8_t ReadByte(int address) { return *At(address); }
     void WriteByte(int address, uint8_t value) { *At(address) = value; }
     uint16_t Read16(int address) { uint16_t v; std::memcpy(&v, At(address), 2); return v; }
     void Write16(int address, int value) { uint16_t v = uint16_t(value); std::memcpy(At(address), &v, 2); }
     int Read32(int address) { int v; std::memcpy(&v, At(address), 4); return v; }
     void Write32(int address, int value) { std::memcpy(At(address), &value, 4); }
+#endif
 
     /// The bytes [address, address + length) in place; they must not run past the top of the 4 GB.
     uint8_t* Bytes(int address, int length);

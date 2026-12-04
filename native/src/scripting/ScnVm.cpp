@@ -103,6 +103,10 @@ uint8_t* ScnVm::Bytes(int address, int length)
 
 void ScnVm::WriteBytes(int address, const uint8_t* bytes, int length)
 {
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    if (length > 0)
+        m_memory->WriteBytes(uint32_t(address), bytes, length);
+#else
     while (length > 0)
     {
         int n = InPiece(address, length);
@@ -111,10 +115,15 @@ void ScnVm::WriteBytes(int address, const uint8_t* bytes, int length)
         length -= n;
         address += n;
     }
+#endif
 }
 
 void ScnVm::ReadBytes(int address, uint8_t* bytes, int length)
 {
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    if (length > 0)
+        m_memory->ReadBytes(uint32_t(address), bytes, length);
+#else
     while (length > 0)
     {
         int n = InPiece(address, length);
@@ -123,6 +132,7 @@ void ScnVm::ReadBytes(int address, uint8_t* bytes, int length)
         length -= n;
         address += n;
     }
+#endif
 }
 
 const uint8_t* ScnVm::ReadView(int address, int length, openshiina::Bytes& spare, int avoid, int avoidLength)
@@ -162,6 +172,10 @@ openshiina::Bytes ScnVm::ReadBytes(int address, int count)
 
 void ScnVm::FillMemory(int dst, int count, uint8_t value)
 {
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    if (count > 0)
+        m_memory->FillBytes(uint32_t(dst), count, value);
+#else
     while (count > 0)
     {
         int n = InPiece(dst, count);
@@ -169,6 +183,7 @@ void ScnVm::FillMemory(int dst, int count, uint8_t value)
         count -= n;
         dst += n;
     }
+#endif
 }
 
 void ScnVm::CopyMemory(int dst, int src, int count)
@@ -193,6 +208,32 @@ void ScnVm::MoveMemory(int dst, int src, int count)
 {
     if (count <= 0 || dst == src)
         return;
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    constexpr int kChunk = 1 << 16;
+    uint8_t buf[kChunk];
+    uint32_t uDst = uint32_t(dst), uSrc = uint32_t(src);
+    bool overlapForward = uDst > uSrc && uint64_t(uDst) < uint64_t(uSrc) + uint64_t(count);
+    if (overlapForward)
+    {
+        for (int rem = count; rem > 0;)
+        {
+            int n = std::min(kChunk, rem);
+            rem -= n;
+            m_memory->ReadBytes(uint32_t(uSrc + uint32_t(rem)), buf, n);
+            m_memory->WriteBytes(uint32_t(uDst + uint32_t(rem)), buf, n);
+        }
+    }
+    else
+    {
+        for (int done = 0; done < count; done += kChunk)
+        {
+            int n = std::min(kChunk, count - done);
+            m_memory->ReadBytes(uint32_t(uSrc + uint32_t(done)), buf, n);
+            m_memory->WriteBytes(uint32_t(uDst + uint32_t(done)), buf, n);
+        }
+    }
+    return;
+#else
     if (IsContiguous(src, count) && IsContiguous(dst, count))
     {
         uint8_t* from = m_memory->Block(uint32_t(src), count);
@@ -202,6 +243,7 @@ void ScnVm::MoveMemory(int dst, int src, int count)
     }
     // across the top of the 4 GB: through a buffer
     WriteBytes(dst, ReadBytes(src, count));
+#endif
 }
 
 std::string ScnVm::ReadString(int address)
@@ -298,10 +340,10 @@ int ScnVm::TryAllocate(int bytes)
         return 0;
     int size = (std::max(bytes, 4) + 15) & ~15;
 #ifdef OPENSHIINA_PORTABLE_MEMORY
-    // Align large blocks (>= 512 KiB) to whole 1 MiB spans so Discard() frees them cleanly back
+    // Align large blocks (>= 64 KiB) to whole 64 KiB pages so Discard() frees them cleanly back
     // to Wasm32 heap without staying pinned beside small long-lived allocations.
-    constexpr int kLargeThreshold = 512 * 1024;
-    constexpr int kPageAlign = 1 << 20;
+    constexpr int kLargeThreshold = 64 * 1024;
+    constexpr int kPageAlign = 1 << 16;
     bool pageAligned = size >= kLargeThreshold;
     if (pageAligned)
         size = (size + (kPageAlign - 1)) & ~(kPageAlign - 1);
@@ -523,6 +565,7 @@ bool ScnVm::RunFrame(int maxRounds)
         if ((OldEngine() ? m_taskWaited : FrameShown || m_mousePolledAgain) && !m_textWentOn)
             break;
     }
+    m_memory->ReclaimRetired();
     return !QuitRequested;
 }
 
@@ -592,7 +635,10 @@ int ScnVm::Run(ScnContext& c)
     {
         // No instruction runs now that a decoded instruction taken out could still be
         if (m_runDepth == 1)
+        {
             m_retired.clear();
+            m_memory->ReclaimRetired();
+        }
         int at = c.Pc;
         const auto& ins = Decode(c, at, transient);
         c.Current = at;

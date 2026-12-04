@@ -192,7 +192,11 @@ void ScnVm::RuleBlend(int dst, int a, int b, int rule, int pixels, int t)
         constexpr int Chunk = 1 << 16;
         ParallelRows::For((bytes + Chunk - 1) / Chunk, bytes / 4, [&](int first, int last) {
             int from = first * Chunk, count = std::min(last * Chunk, bytes) - from;
-            part(count, Bytes(rule + from, count), Bytes(a + from, count), b != 0 ? Bytes(b + from, count) : nullptr, Bytes(dst + from, count));
+            const uint8_t* pRule = Bytes(rule + from, count);
+            const uint8_t* pA = Bytes(a + from, count);
+            const uint8_t* pB = b != 0 ? Bytes(b + from, count) : nullptr;
+            uint8_t* pDst = Bytes(dst + from, count);
+            part(count, pRule, pA, pB, pDst);
         });
         return;
     }

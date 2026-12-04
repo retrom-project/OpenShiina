@@ -1445,8 +1445,8 @@ void ScnVm::StretchCopy(int dst, int x, int y, int w, int h, int src, int sx, in
         int to = d0 + ty * dp, from = s0 + fy * spitch;
         if (dw > 0 && swid > 0 && IsContiguous(to, dw * 3) && IsContiguous(from, swid * 3))
         {
-            uint8_t* target = Bytes(to, dw * 3);
             const uint8_t* source = Bytes(from, swid * 3);
+            uint8_t* target = Bytes(to, dw * 3);
             for (int col = 0; col < std::abs(w); col++)
             {
                 int tx = x + col, fx = sx + int(int64_t(col) * sw / w);

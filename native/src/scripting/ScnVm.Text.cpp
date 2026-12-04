@@ -1799,10 +1799,7 @@ void ScnVm::BitBlt(int dst, int x, int y, int width, int height, int src, int sx
     // A row read whole, then written: memmove where both are pieces of memory
     int bytes = width * 3;
     for (int row = 0; row < height; row++, d += dp, s += sp)
-        if (IsContiguous(d, bytes) && IsContiguous(s, bytes))
-            std::memmove(Bytes(d, bytes), Bytes(s, bytes), size_t(bytes));
-        else
-            WriteBytes(d, ReadBytes(s, bytes));
+        MoveMemory(d, s, bytes);
 }
 
 // A rectangle of the record's surface filled with its background colour (OBkColor), clipped
