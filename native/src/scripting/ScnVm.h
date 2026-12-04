@@ -661,6 +661,8 @@ private:
         bool Has = false;
         int Dst = 0, DstPitch = 0, Dl = 0, Dt = 0, Dr = 0, Db = 0;
         int Src = 0, SrcPitch = 0, Sl = 0, St = 0, Sr = 0, Sb = 0;
+        int OutRows = 0, OutRowBytes = 0;
+        openshiina::Bytes Output;
     };
     ScaleSseMemo m_scaleSseMemo[2] = {};
     int m_scaleSseMemoNext = 0;

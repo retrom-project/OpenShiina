@@ -157,7 +157,13 @@ int ScnVm::CreatePicture(int width, int height, int bytesPerPixel, int frames)
 {
     int line = width * bytesPerPixel;
     int frameBytes = (line + 0xC) * height;
-    int picture = Allocate((frameBytes + 0x18) * frames + 8);
+    int totalBytes = (frameBytes + 0x18) * frames + 8;
+    int picture = Allocate(totalBytes);
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    if (picture != 0 && totalBytes > 0 && totalBytes <= (64 << 20) &&
+        uint64_t(uint32_t(picture)) + uint64_t(totalBytes) <= uint64_t(ScnAddressSpace::Size))
+        m_memory->Block(uint32_t(picture), totalBytes);
+#endif
     Write32(picture + 4, frames);
     uint32_t code = bytesPerPixel == 3 ? 0x40000000u : bytesPerPixel == 4 ? 0x80000000u : uint32_t(height);
     code |= uint32_t(line + 6);

@@ -317,7 +317,7 @@ public:
         uint32_t done = 0;
         while (done < avail)
         {
-            uint32_t chunk = std::min<uint32_t>(avail - done, 262144u);
+            uint32_t chunk = std::min<uint32_t>(avail - done, 4194304u);
             uint32_t got = js_read_game_range(it->second.FileId, static_cast<double>(offset + done), dst + done, chunk);
             done += got;
             if (got < chunk)

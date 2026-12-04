@@ -29,7 +29,7 @@ void MaskByte0(Simd::Level level, uint8_t* row, const uint8_t* mask, int bytes);
 /// 04C4's pixels with an alpha each (ScnVm.Sprites.cpp, run method 4): n pixels of in (alpha, b, g,
 /// r) onto out (b, g, r), the alpha through table when there is one: 0xFF copies the colour, 0
 /// leaves the picture, else d + ((s - d) a >> 8).
-void AlphaPixels(Simd::Level level, int n, const uint8_t* in, uint8_t* out, const uint8_t* table);
+void AlphaPixels(Simd::Level level, int n, const uint8_t* in, uint8_t* out, const uint8_t* table, int alphaScale = -1);
 
 /// 0562's "over" of one pixel (ScnVm.Layers.cpp): source and dst are (alpha, b, g, r) from the low
 /// byte up; source alpha 0 keeps dst, 255 or a clear dst copies the source, else both mixed.

@@ -214,7 +214,7 @@ uint32_t ReadAt(const std::string& path, int64_t offset, uint8_t* dst, uint32_t 
         return 0;
     if (s_vfs)
     {
-        constexpr uint32_t kMaxChunk = 65536;
+        constexpr uint32_t kMaxChunk = 4 * 1024 * 1024;
         uint32_t total = 0;
         while (total < count)
         {
@@ -249,7 +249,7 @@ bool ReadAll(const std::string& path, std::vector<uint8_t>& data)
         data.resize(size_t(*sz));
         if (*sz == 0)
             return true;
-        constexpr uint32_t kMaxChunk = 65536;
+        constexpr uint32_t kMaxChunk = 4 * 1024 * 1024;
         int64_t pos = 0;
         while (pos < *sz)
         {

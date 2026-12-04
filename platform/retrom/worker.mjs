@@ -96,60 +96,81 @@ class BoundedChunkCache {
     this.files = files;
     this.readState = readState;
     this.readData = readData;
+    this.maxBatchChunks = Math.max(1, Math.floor(readData.byteLength / CHUNK_SIZE));
     this.cache = new Map();
     this.aborted = false;
   }
 
-  fetchChunk(fileId, chunkIndex) {
-    const file = this.files[fileId];
-    if (!file) return null;
-    const offset = chunkIndex * CHUNK_SIZE;
-    if (offset >= file.sizeBytes) return null;
-    const length = Math.min(CHUNK_SIZE, file.sizeBytes - offset);
-
-    const key = `${fileId}:${chunkIndex}`;
-    const hit = this.cache.get(key);
-    if (hit) {
+  putCache(key, copy) {
+    if (this.cache.has(key)) {
       this.cache.delete(key);
-      this.cache.set(key, hit);
-      return hit;
+    } else if (this.cache.size >= MAX_CACHE_CHUNKS) {
+      const oldest = this.cache.keys().next().value;
+      this.cache.delete(oldest);
     }
+    this.cache.set(key, copy);
+  }
 
-    if (this.aborted) return null;
+  fetchSpan(fileId, startChunk, chunkCount) {
+    const file = this.files[fileId];
+    if (!file || this.aborted) return 0;
+    const offset = startChunk * CHUNK_SIZE;
+    if (offset >= file.sizeBytes) return 0;
+    const spanBytes = Math.min(chunkCount * CHUNK_SIZE, file.sizeBytes - offset, this.readData.byteLength);
+    if (spanBytes <= 0) return 0;
+
     Atomics.store(this.readState, 0, 1);
-    self.postMessage({type: "read", file: fileId, offset, length});
+    self.postMessage({type: "read", file: fileId, offset, length: spanBytes});
     Atomics.wait(this.readState, 0, 1);
     const status = Atomics.load(this.readState, 0);
     if (status === -2) {
       this.aborted = true;
-      return null;
+      return 0;
     }
     if (status !== 2) {
       throw new Error("OPENSHIINA_READ_FAILED");
     }
     const got = Atomics.load(this.readState, 1);
-    const copy = this.readData.slice(0, got);
-    if (this.cache.size >= MAX_CACHE_CHUNKS) {
-      const oldest = this.cache.keys().next().value;
-      this.cache.delete(oldest);
+    for (let pos = 0, c = startChunk; pos < got; pos += CHUNK_SIZE, c += 1) {
+      const len = Math.min(CHUNK_SIZE, got - pos);
+      const key = `${fileId}:${c}`;
+      this.putCache(key, this.readData.slice(pos, pos + len));
     }
-    this.cache.set(key, copy);
-    return copy;
+    return got;
   }
 
   readRange(module, fileId, offset, dstPtr, count) {
     const file = this.files[fileId];
     if (!file || offset < 0 || offset >= file.sizeBytes || count <= 0) return 0;
     const avail = Math.min(count, file.sizeBytes - offset);
+    const lastChunk = Math.floor((offset + avail - 1) / CHUNK_SIZE);
     let done = 0;
     while (done < avail) {
       const cur = offset + done;
       const chunkIndex = Math.floor(cur / CHUNK_SIZE);
       const inChunk = cur - chunkIndex * CHUNK_SIZE;
-      const chunk = this.fetchChunk(fileId, chunkIndex);
-      if (!chunk || inChunk >= chunk.length) break;
-      const take = Math.min(avail - done, chunk.length - inChunk);
-      module.HEAPU8.set(chunk.subarray(inChunk, inChunk + take), dstPtr + done);
+      const key = `${fileId}:${chunkIndex}`;
+      const hit = this.cache.get(key);
+      if (hit) {
+        this.cache.delete(key);
+        this.cache.set(key, hit);
+        if (inChunk >= hit.length) break;
+        const take = Math.min(avail - done, hit.length - inChunk);
+        module.HEAPU8.set(hit.subarray(inChunk, inChunk + take), dstPtr + done);
+        done += take;
+        continue;
+      }
+      // Coalesce consecutive uncached 256 KiB chunks up to maxBatchChunks (4 MiB) into a single
+      // Worker <-> Main sync IPC so bridge.mjs pipelines bounded <= 256 KiB Range reads in parallel.
+      let run = 1;
+      const maxRun = Math.min(this.maxBatchChunks, lastChunk - chunkIndex + 1);
+      while (run < maxRun && !this.cache.has(`${fileId}:${chunkIndex + run}`)) {
+        run += 1;
+      }
+      const got = this.fetchSpan(fileId, chunkIndex, run);
+      if (got <= inChunk) break;
+      const take = Math.min(avail - done, got - inChunk);
+      module.HEAPU8.set(this.readData.subarray(inChunk, inChunk + take), dstPtr + done);
       done += take;
     }
     return done;
@@ -202,10 +223,13 @@ let cursorY = 0;
 const screenshotTracker = new ScreenshotTracker();
 let pendingSaveScreenshot = null; // { rgba: Uint8Array, width, height } | null
 let gameplayEpochAtLastInput = 0;
-// Map<normalizedRelPath | "*", { gpAtInput, gpAtWrite, framesLeft, shot, inMenuAtWrite }>
+let lastUserInputFrame = -1000;
+let inputFocused = true;
+// Map<normalizedRelPath | "*", { gpAtInput, gpAtWrite, framesLeft, shot, inMenuAtWrite, spontaneous }>
 const pendingSaveWrites = new Map();
 const MENU_SAVE_SETTLE_FRAMES = 8;
 const GAMEPLAY_SAVE_SETTLE_FRAMES = 36;
+const SPONTANEOUS_WRITE_INPUT_WINDOW_FRAMES = 18;
 
 function getLiveRgbaView() {
   if (!wasm || width <= 0 || height <= 0) return null;
@@ -283,24 +307,34 @@ function scheduleSaveWrite(rawName = "") {
   if (key !== "*") {
     saveStore.notePresentFiles([key]);
   }
-  // Avoid copying an 8.3 MB 1080p screenshot on every click for known rolling auto/system files.
-  const skipShot = curGp <= 0 || Boolean(rawName && saveStore.isLikelyRollingOrGlobal(rawName));
-  const shot = skipShot ? null : captureCandidateScreenshot(curGp);
   const inMenu = screenshotTracker.inMenu;
+  // A live-gameplay write firing without recent canvas input (e.g. timer auto-save >300ms after
+  // last click, or during blur/pause/WM_ACTIVATEAPP) is automatic rather than a player QSave click.
+  const spontaneous =
+    !inMenu && (!inputFocused || paused || frames - lastUserInputFrame > SPONTANEOUS_WRITE_INPUT_WINDOW_FRAMES);
+  // Avoid copying an 8.3 MB 1080p screenshot on every click for known rolling auto/system files.
+  const skipShot = curGp <= 0 || spontaneous || Boolean(rawName && saveStore.isLikelyRollingOrGlobal(rawName));
+  const shot = skipShot ? null : captureCandidateScreenshot(curGp);
   const existing = pendingSaveWrites.get(key);
   if (!existing) {
     const settleFrames =
-      inMenu || skipShot ? MENU_SAVE_SETTLE_FRAMES : GAMEPLAY_SAVE_SETTLE_FRAMES;
+      spontaneous ? 1 : inMenu || skipShot ? MENU_SAVE_SETTLE_FRAMES : GAMEPLAY_SAVE_SETTLE_FRAMES;
     pendingSaveWrites.set(key, {
       gpAtInput: gameplayEpochAtLastInput,
       gpAtWrite: curGp,
       framesLeft: settleFrames,
       shot,
       inMenuAtWrite: inMenu,
+      spontaneous,
     });
   } else {
-    // If dialogue already advanced since the first queued write for this file, flush immediately
-    // as a rolling auto-save so it is permanently classified into global/.
+    // If dialogue already advanced since the first queued write for this file, or this write fired
+    // spontaneously without user input, flush immediately as rolling auto-save into global/.
+    if (spontaneous) {
+      existing.spontaneous = true;
+      flushPendingSaveEntries([key], false);
+      return;
+    }
     if (curGp > existing.gpAtWrite) {
       flushPendingSaveEntries([key], false);
       return;
@@ -325,7 +359,7 @@ function flushMenuPendingSaves() {
   }
 }
 
-function tickPendingSaves(forceAll = false) {
+function tickPendingSaves(forceAll = false, allowUnsettledLive = false) {
   if (!wasm || !saveStore) return;
   if (pendingSaveWrites.size === 0) {
     if (forceAll) {
@@ -337,14 +371,27 @@ function tickPendingSaves(forceAll = false) {
   const currentGp = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
   const readyKeys = [];
   for (const [key, entry] of pendingSaveWrites) {
-    entry.framesLeft -= 1;
-    const advanced = currentGp > entry.gpAtInput || currentGp > entry.gpAtWrite;
-    if (forceAll || advanced || entry.framesLeft <= 0) {
+    const advanced = Boolean(entry.spontaneous) || currentGp > entry.gpAtInput || currentGp > entry.gpAtWrite;
+    if (advanced) {
+      readyKeys.push(key);
+      continue;
+    }
+    // Pause live-gameplay settle countdown while unfocused/paused so external UI interaction (e.g.
+    // host toolbar/debug panel blur) never prematurely promotes an unseen rolling auto-save.
+    if (!entry.inMenuAtWrite && !inputFocused && !allowUnsettledLive) {
+      continue;
+    }
+    if (!forceAll) {
+      entry.framesLeft -= 1;
+    }
+    if (entry.framesLeft <= 0 || (forceAll && (entry.inMenuAtWrite || allowUnsettledLive))) {
       readyKeys.push(key);
     }
   }
   if (readyKeys.length > 0) {
-    flushPendingSaveEntries(readyKeys, forceAll);
+    flushPendingSaveEntries(readyKeys, forceAll && allowUnsettledLive);
+  } else if (forceAll) {
+    syncWasmSavesIntoStore(null, currentGp > gameplayEpochAtLastInput, null, false, currentGp);
   }
 }
 
@@ -358,7 +405,7 @@ function flushPendingSaveEntries(keys, syncAllRemaining = false) {
     const entry = pendingSaveWrites.get(key);
     if (!entry) continue;
     pendingSaveWrites.delete(key);
-    const advanced = currentGp > entry.gpAtInput || currentGp > entry.gpAtWrite;
+    const advanced = Boolean(entry.spontaneous) || currentGp > entry.gpAtInput || currentGp > entry.gpAtWrite;
     if (key === "*") {
       wildcardAdvanced = wildcardAdvanced === null ? advanced : wildcardAdvanced || advanced;
     } else {
@@ -569,6 +616,7 @@ function releaseAllInputs() {
 function handleInput(input) {
   if (!wasm || paused || ended) return;
   if (input.kind === "release") {
+    inputFocused = false;
     releaseAllInputs();
     return;
   }
@@ -583,10 +631,14 @@ function handleInput(input) {
     cursorY = input.y | 0;
     const pt = makePointLParam(cursorX, cursorY);
     if (input.pressed) {
+      inputFocused = true;
+      lastUserInputFrame = frames;
       flushMenuPendingSaves();
       saveStore?.markUserInteraction();
       gameplayEpochAtLastInput = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
       screenshotTracker.onUserInput(input.button === 2, getLiveRgbaView());
+    } else if (inputFocused) {
+      lastUserInputFrame = frames;
     }
     if (input.button === 0) {
       heldButtons = input.pressed ? heldButtons | 1 : heldButtons & ~1;
@@ -601,6 +653,8 @@ function handleInput(input) {
     return;
   }
   if (input.kind === "wheel") {
+    inputFocused = true;
+    lastUserInputFrame = frames;
     flushMenuPendingSaves();
     saveStore?.markUserInteraction();
     gameplayEpochAtLastInput = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
@@ -615,12 +669,15 @@ function handleInput(input) {
     if (!mapped) return;
     const [vk, scan] = mapped;
     if (input.pressed) {
+      inputFocused = true;
+      lastUserInputFrame = frames;
       flushMenuPendingSaves();
       saveStore?.markUserInteraction();
       gameplayEpochAtLastInput = typeof wasm._osi_gameplay_epoch === "function" ? wasm._osi_gameplay_epoch() | 0 : 0;
       screenshotTracker.onUserInput(vk === 0x1b, getLiveRgbaView());
       heldKeys.set(vk, scan);
     } else {
+      if (inputFocused) lastUserInputFrame = frames;
       heldKeys.delete(vk);
     }
     const msg = input.altKey ? (input.pressed ? WM_SYSKEYDOWN : WM_SYSKEYUP) : input.pressed ? WM_KEYDOWN : WM_KEYUP;
@@ -663,7 +720,7 @@ function tick() {
     tickPendingSaves(rc === 0);
     pushStatus("status", false);
     if (rc === 0) {
-      tickPendingSaves(true);
+      tickPendingSaves(true, false);
       running = false;
       ended = true;
       pushStatus("status", true);
@@ -843,6 +900,7 @@ self.onmessage = async event => {
     }
     if (msg.type === "pause") {
       paused = true;
+      inputFocused = false;
       if (timerId !== null) {
         clearTimeout(timerId);
         timerId = null;
@@ -875,7 +933,7 @@ self.onmessage = async event => {
       return;
     }
     if (msg.type === "export") {
-      tickPendingSaves(true);
+      tickPendingSaves(true, false);
       const needsShot = saveStore.hasUnexportedSavePoint();
       let shotBlob = null;
       let rgbaTransfer = null;

@@ -167,9 +167,10 @@ void ColourAlphaNeon(int n, uint8_t* out, uint8_t b, uint8_t g, uint8_t r, int a
 
 /// Pixels with an alpha each (method 4; the alpha through table for blend 0x40000000): 0xFF copies
 /// the colour, 0 leaves the picture, else d + ((s - d) a >> 8)
-void DrawAlphaPixels(int n, const uint8_t* src, int s, uint8_t* row, int d, const uint8_t* table)
+void DrawAlphaPixels(int n, const uint8_t* src, int s, uint8_t* row, int d, const uint8_t* table, int alphaScale = -1)
 {
 #if defined(__aarch64__)
+    (void)alphaScale;
     if (!table)
     {
         // The same sums with no branch, so the compiler does several pixels at once (NEON):
@@ -191,7 +192,7 @@ void DrawAlphaPixels(int n, const uint8_t* src, int s, uint8_t* row, int d, cons
     AlphaPixelsTableNeon(n, src + s, row + d, table);
 #else
     // (the row never shares bytes with the run: ReadRow copies it then)
-    VectorRows::AlphaPixels(Simd::Best(), n, src + s, row + d, table);
+    VectorRows::AlphaPixels(Simd::Best(), n, src + s, row + d, table, alphaScale);
 #endif
 }
 
@@ -262,6 +263,51 @@ std::string ScnVm::CheckSpriteLanes()
         ColourAlpha(n, scalar.data(), in[1], in[2], in[3], alpha);
         if (neon != scalar && differed++ < 3)
             report += std::format(" a colour of {} at {};", n, alpha);
+    }
+    return differed == 0 ? std::string() : std::format(" {} sprite runs differed:", differed) + report;
+#elif defined(__wasm_simd128__)
+    // Verify Wasm SIMD128 AlphaPixels (plain, arbitrary table, and StepTable alphaScale) + ColourAlpha
+    // against scalar reference on 20,000 random runs.
+    std::mt19937 random(54321);
+    std::vector<uint8_t> in(4 * 48), before(3 * 48), simd, scalar;
+    uint8_t table[256];
+    int differed = 0;
+    std::string report;
+    for (int round = 0; round < 20000; round++)
+    {
+        int mode = round % 4;
+        for (size_t k = 0; k < in.size(); k += 4)
+        {
+            in[k] = mode == 0 ? 0xFF : mode == 1 ? 0 : mode == 2 ? uint8_t(round & 0xFF) : uint8_t(random());
+            in[k + 1] = uint8_t(random());
+            in[k + 2] = uint8_t(random());
+            in[k + 3] = uint8_t(random());
+        }
+        for (auto& v : before)
+            v = uint8_t(random());
+        int n = int(random() % 48), alpha = int(random() % 257);
+        StepTable(table, alpha, 256);
+
+        simd = before;
+        scalar = before;
+        VectorRows::AlphaPixels(Simd::Best(), n, in.data(), simd.data(), nullptr, -1);
+        VectorRows::AlphaPixels(Simd::Level::Plain, n, in.data(), scalar.data(), nullptr, -1);
+        if (simd != scalar && differed++ < 3)
+            report += std::format(" alpha(null) of {};", n);
+
+        simd = before;
+        scalar = before;
+        VectorRows::AlphaPixels(Simd::Best(), n, in.data(), simd.data(), table, alpha);
+        VectorRows::AlphaPixels(Simd::Level::Plain, n, in.data(), scalar.data(), table, -1);
+        if (simd != scalar && differed++ < 3)
+            report += std::format(" alpha(step {}) of {};", alpha, n);
+
+        simd = before;
+        scalar = before;
+        VectorRows::ColourAlpha(Simd::Best(), n, simd.data(), in[1], in[2], in[3], alpha & 0xFF);
+        VectorRows::ColourAlpha(Simd::Level::Plain, n, scalar.data(), in[1], in[2], in[3], alpha & 0xFF);
+        if (simd != scalar && differed++ < 3)
+            report += std::format(" colour of {} at {};", n, alpha & 0xFF);
     }
     return differed == 0 ? std::string() : std::format(" {} sprite runs differed:", differed) + report;
 #else
@@ -740,16 +786,30 @@ const uint8_t* ScnVm::ReadRow(int p, int dst, int bytes, int pixels)
     // the 4 GB with the 16 bytes read past its runs). A length of 0 is a row the scripts made
     // themselves without one: its runs are walked over for its pixels
 #ifdef OPENSHIINA_PORTABLE_MEMORY
-    if (const uint8_t* hdr = m_memory->TryBlock(uint32_t(p), 2))
+    if (const uint8_t* hdr = m_memory->TryBlock(uint32_t(p), 8))
     {
         int len = LittleEndian::ToUInt16(hdr);
+        int n = 0;
         if (len != 0)
         {
-            int n = len + 16;
-            if ((int64_t(p) + n <= dst || int64_t(dst) + bytes <= p) && IsContiguous(p, n))
-                if (const uint8_t* direct = m_memory->TryBlock(uint32_t(p), n))
-                    return direct;
+            n = len + 16;
         }
+        else
+        {
+            // Fast path for single-run raw CreatePicture rows (len==0, code==0x8000 / 0x4000, count==pixels)
+            uint16_t code = LittleEndian::ToUInt16(hdr + 2);
+            int method = code >> 13;
+            int cnt = code & 0x7FF;
+            if (cnt == 0 && ((code >> 11) & 3) == 0 && (method == 4 || method == 2))
+            {
+                int runCount = int(LittleEndian::ToUInt32(hdr + 4));
+                if (runCount >= pixels && runCount <= 0x100000)
+                    n = 8 + runCount * (method == 4 ? 4 : 3) + 16;
+            }
+        }
+        if (n > 0 && (int64_t(p) + n <= dst || int64_t(dst) + bytes <= p))
+            if (const uint8_t* direct = m_memory->TryBlock(uint32_t(p), n))
+                return direct;
     }
 #endif
     int n = Read16(p) + 16;
@@ -1010,7 +1070,7 @@ void ScnVm::DrawRunAlpha(int method, int n, const uint8_t* src, int s, uint8_t* 
         return;
     }
     case 4:
-        DrawAlphaPixels(n, src, s, row, d, blend.T1);
+        DrawAlphaPixels(n, src, s, row, d, blend.T1, (blend.AlphaValue >= 0 && blend.AlphaValue <= 256) ? blend.AlphaValue : -1);
         return;
     default:
     {

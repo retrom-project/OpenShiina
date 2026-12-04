@@ -11,6 +11,8 @@
 #include <cstring>
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
+#elif defined(__wasm_simd128__)
+#include <wasm_simd128.h>
 #endif
 
 namespace openshiina::scripting {
@@ -28,6 +30,14 @@ void BgrxToBgr(const uint8_t* src, uint8_t* dst, int pixels)
         uint8x16x3_t bgr = {{v.val[0], v.val[1], v.val[2]}};
         vst3q_u8(dst + x * 3, bgr);
     }
+#elif defined(__wasm_simd128__)
+    for (; x + 4 <= pixels; x += 4)
+    {
+        v128_t v = wasm_v128_load(src + x * 4);
+        v128_t bgr = wasm_i8x16_shuffle(v, v, 0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 0, 0, 0, 0);
+        wasm_v128_store64_lane(dst + x * 3, bgr, 0);
+        wasm_v128_store32_lane(dst + x * 3 + 8, bgr, 2);
+    }
 #endif
     for (; x < pixels; x++)
     {
@@ -41,15 +51,45 @@ void BgrxToBgr(const uint8_t* src, uint8_t* dst, int pixels)
 bool Differs(const uint8_t* a, const uint8_t* b, int length, int& first, int& last)
 {
     first = 0;
+#if defined(__wasm_simd128__)
+    while (first + 64 <= length)
+    {
+        v128_t d0 = wasm_v128_xor(wasm_v128_load(a + first), wasm_v128_load(b + first));
+        v128_t d1 = wasm_v128_xor(wasm_v128_load(a + first + 16), wasm_v128_load(b + first + 16));
+        v128_t d2 = wasm_v128_xor(wasm_v128_load(a + first + 32), wasm_v128_load(b + first + 32));
+        v128_t d3 = wasm_v128_xor(wasm_v128_load(a + first + 48), wasm_v128_load(b + first + 48));
+        if (wasm_v128_any_true(wasm_v128_or(wasm_v128_or(d0, d1), wasm_v128_or(d2, d3))))
+            break;
+        first += 64;
+    }
+    while (first + 16 <= length && !wasm_v128_any_true(wasm_v128_xor(wasm_v128_load(a + first), wasm_v128_load(b + first))))
+        first += 16;
+#else
     while (first + 64 <= length && std::memcmp(a + first, b + first, 64) == 0)
         first += 64;
+#endif
     while (first < length && a[first] == b[first])
         first++;
     if (first >= length)
         return false;
     last = length;
+#if defined(__wasm_simd128__)
+    while (last - first >= 64)
+    {
+        v128_t d0 = wasm_v128_xor(wasm_v128_load(a + last - 64), wasm_v128_load(b + last - 64));
+        v128_t d1 = wasm_v128_xor(wasm_v128_load(a + last - 48), wasm_v128_load(b + last - 48));
+        v128_t d2 = wasm_v128_xor(wasm_v128_load(a + last - 32), wasm_v128_load(b + last - 32));
+        v128_t d3 = wasm_v128_xor(wasm_v128_load(a + last - 16), wasm_v128_load(b + last - 16));
+        if (wasm_v128_any_true(wasm_v128_or(wasm_v128_or(d0, d1), wasm_v128_or(d2, d3))))
+            break;
+        last -= 64;
+    }
+    while (last - first >= 16 && !wasm_v128_any_true(wasm_v128_xor(wasm_v128_load(a + last - 16), wasm_v128_load(b + last - 16))))
+        last -= 16;
+#else
     while (last - first > 64 && std::memcmp(a + last - 64, b + last - 64, 64) == 0)
         last -= 64;
+#endif
     while (last > first + 1 && a[last - 1] == b[last - 1])
         last--;
     return true;
@@ -116,12 +156,10 @@ void ScnVm::Paint()
             int r = std::min(r0, width), b = std::min(b0, height);
             for (int y = t; y < b && l < r; y++)
             {
-                uint8_t* src = m_paintRow.data();
-                ReadBytes(pixels + y * pitch + l * bytes, src, (r - l) * bytes);
-                const uint8_t* line = src;
+                const uint8_t* line = ReadView(pixels + y * pitch + l * bytes, (r - l) * bytes, m_paintRow);
                 if (bytes == 4)
                 {
-                    BgrxToBgr(src, m_paintBgr.data(), r - l);
+                    BgrxToBgr(line, m_paintBgr.data(), r - l);
                     line = m_paintBgr.data();
                 }
                 // Only what differs from the window's picture is written and counted as changed: a
