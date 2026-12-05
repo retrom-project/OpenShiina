@@ -804,6 +804,19 @@ async function startEngine(msg) {
 
   wasm._osi_vfs_reset();
 
+  // Register active overlay roots BEFORE files so WasmVirtualFs isolates inactive .retrom/** paths.
+  const overlayRoots = Array.isArray(msg.overlayRoots) ? msg.overlayRoots : [];
+  for (const root of overlayRoots) {
+    const byteLen = wasm.lengthBytesUTF8(root) + 1;
+    const ptr = wasm._malloc(byteLen);
+    wasm.stringToUTF8(root, ptr, byteLen);
+    const ok = wasm._osi_vfs_add_overlay_root(ptr);
+    wasm._free(ptr);
+    if (!ok) {
+      throw new Error("OPENSHIINA_OVERLAY_ROOTS_INVALID");
+    }
+  }
+
   // Register game files into WASM VFS (metadata only — zero bytes eagerly loaded!)
   for (let i = 0; i < msg.files.length; i += 1) {
     const file = msg.files[i];
@@ -833,7 +846,7 @@ async function startEngine(msg) {
     }
   }
 
-  // Load bundled NotoSansSC OFL font into FreeType WebFonts
+  // Load bundled NotoSansSC OFL fallback font into FreeType WebFonts
   const fontBytes = new Uint8Array(msg.font);
   const fPtr = wasm._malloc(fontBytes.length);
   wasm.HEAPU8.set(fontBytes, fPtr);
@@ -841,6 +854,18 @@ async function startEngine(msg) {
   wasm._free(fPtr);
   if (!fontOk) {
     throw new Error("OPENSHIINA_FONT_INIT_FAILED");
+  }
+
+  // Load optional primary overlay font (overlayFontPath) ahead of built-in NotoSansSC with per-glyph fallback
+  if (msg.overlayFont) {
+    const ovBytes = new Uint8Array(msg.overlayFont);
+    const ovPtr = wasm._malloc(ovBytes.length);
+    wasm.HEAPU8.set(ovBytes, ovPtr);
+    const ovOk = wasm._osi_font_load_overlay(ovPtr, ovBytes.length);
+    wasm._free(ovPtr);
+    if (!ovOk) {
+      throw new Error("OPENSHIINA_OVERLAY_FONT_INIT_FAILED");
+    }
   }
 
   // Initialize OpenShiina engine

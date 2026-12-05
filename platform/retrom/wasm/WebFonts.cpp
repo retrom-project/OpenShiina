@@ -23,6 +23,12 @@ constexpr float kStandInAverageWidth = 0.5f;
 
 FT_Library FtLib(void* p) { return static_cast<FT_Library>(p); }
 
+bool IsWhitespaceCodepoint(uint32_t ch)
+{
+    return ch == 0x09 || ch == 0x0A || ch == 0x0B || ch == 0x0C || ch == 0x0D || ch == 0x20 || ch == 0xA0 || ch == 0x1680
+           || (ch >= 0x2000 && ch <= 0x200A) || ch == 0x202F || ch == 0x205F || ch == 0x3000;
+}
+
 std::vector<std::string> ExtractFamilyNames(FT_Face face)
 {
     std::vector<std::string> names;
@@ -75,7 +81,7 @@ struct WebFonts::Face
 {
     FT_Face Ft = nullptr;
     std::vector<std::string> Families;
-    std::vector<uint8_t> Bytes;
+    std::shared_ptr<std::vector<uint8_t>> Bytes;
 };
 
 struct WebFonts::Font
@@ -104,7 +110,7 @@ WebFonts::WebFonts()
 
 WebFonts::~WebFonts()
 {
-    for (auto* list : {&m_faces, &m_memoryFaces})
+    for (auto* list : {&m_overlayFaces, &m_systemFaces, &m_memoryFaces})
         for (auto& face : *list)
             if (face->Ft)
                 FT_Done_Face(face->Ft);
@@ -112,16 +118,40 @@ WebFonts::~WebFonts()
         FT_Done_FreeType(FtLib(m_library));
 }
 
+int32_t WebFonts::LoadFacesInto(const uint8_t* data, size_t length, std::vector<std::unique_ptr<Face>>& target, int32_t maxFaces)
+{
+    if (!m_library || !data || length == 0 || maxFaces <= 0)
+        return 0;
+    auto shared = std::make_shared<std::vector<uint8_t>>(data, data + length);
+    int32_t added = 0;
+    for (FT_Long index = 0; index < maxFaces; ++index)
+    {
+        auto face = std::make_unique<Face>();
+        face->Bytes = shared;
+        if (FT_New_Memory_Face(FtLib(m_library), face->Bytes->data(), FT_Long(face->Bytes->size()), index, &face->Ft) != 0)
+            break;
+        face->Families = ExtractFamilyNames(face->Ft);
+        FT_Long total = face->Ft->num_faces;
+        target.push_back(std::move(face));
+        ++added;
+        if (index + 1 >= total)
+            break;
+    }
+    return added;
+}
+
+bool WebFonts::LoadOverlayFont(const uint8_t* data, size_t length)
+{
+    if (LoadFacesInto(data, length, m_overlayFaces, 16) <= 0)
+        return false;
+    ClearGlyphCache();
+    return true;
+}
+
 bool WebFonts::LoadSystemFont(const uint8_t* data, size_t length)
 {
-    if (!m_library || !data || length == 0)
+    if (LoadFacesInto(data, length, m_systemFaces, 16) <= 0)
         return false;
-    auto face = std::make_unique<Face>();
-    face->Bytes.assign(data, data + length);
-    if (FT_New_Memory_Face(FtLib(m_library), face->Bytes.data(), FT_Long(face->Bytes.size()), 0, &face->Ft) != 0)
-        return false;
-    face->Families = ExtractFamilyNames(face->Ft);
-    m_faces.push_back(std::move(face));
     ClearGlyphCache();
     return true;
 }
@@ -133,6 +163,18 @@ void WebFonts::ClearGlyphCache()
     for (auto& [_, f] : m_fonts)
         if (f)
             f->Glyphs.clear();
+}
+
+WebFonts::GlyphSource WebFonts::ProbeChar(uint32_t ch, int32_t sizePx)
+{
+    os_font_request req{};
+    req.height = sizePx > 0 ? sizePx : 16;
+    req.weight = 400;
+    req.face = "System";
+    auto f = Make(req);
+    GlyphSource src = GlyphSource::None;
+    (void)RenderChar(*f, ch, false, ch > 0xFF ? 0x8140 : int(ch), &src);
+    return src;
 }
 
 std::unique_ptr<WebFonts::Font> WebFonts::Make(const os_font_request& r)
@@ -190,22 +232,11 @@ WebFonts::Font& WebFonts::Get(int32_t font)
 
 int32_t WebFonts::AddMemoryFonts(const uint8_t* data, int32_t size)
 {
-    if (!m_library || !data || size <= 0)
+    if (size <= 0)
         return 0;
-    int32_t added = 0;
-    for (FT_Long index = 0; index < 64; ++index)
-    {
-        auto face = std::make_unique<Face>();
-        face->Bytes.assign(data, data + size);
-        if (FT_New_Memory_Face(FtLib(m_library), face->Bytes.data(), FT_Long(face->Bytes.size()), index, &face->Ft) != 0)
-            break;
-        face->Families = ExtractFamilyNames(face->Ft);
-        FT_Long total = face->Ft->num_faces;
-        m_memoryFaces.push_back(std::move(face));
-        ++added;
-        if (index + 1 >= total)
-            break;
-    }
+    int32_t added = LoadFacesInto(data, size_t(size), m_memoryFaces, 64);
+    if (added > 0)
+        ClearGlyphCache();
     return added;
 }
 
@@ -229,11 +260,24 @@ void WebFonts::TextExtent(int32_t font, const uint8_t* text, int32_t length, int
 {
     Font& f = Get(font);
     int w = 0;
+    const bool utf8Mode = Text::GetActiveEncoding() == Text::Encoding::Utf8;
     for (int32_t i = 0; i < length; ++i)
     {
         int code = text[i];
-        if (Text::IsLeadByte(uint8_t(code)) && i + 1 < length)
+        if (utf8Mode && code >= 0x80)
+        {
+            size_t step = Text::CharByteLength(text + i, size_t(length - i), Text::Encoding::Utf8);
+            if (step > 1 && i + int32_t(step) <= length)
+            {
+                auto cps = Text::Utf8ToCodePoints(std::string_view(reinterpret_cast<const char*>(text + i), step));
+                code = cps.empty() ? '?' : int(cps.front());
+                i += int32_t(step) - 1;
+            }
+        }
+        else if (Text::IsLeadByte(uint8_t(code)) && i + 1 < length)
+        {
             code = (code << 8) | text[++i];
+        }
         bool gaiji = m_gaiji.count(code) != 0;
         if (f.Own || gaiji)
         {
@@ -293,65 +337,120 @@ ScnGlyph WebFonts::RenderCode(Font& f, int code)
     return RenderChar(f, uint32_t(cp), f.Own != nullptr, code);
 }
 
-ScnGlyph WebFonts::RenderChar(Font& f, uint32_t ch, bool proportional, int code)
+ScnGlyph WebFonts::RenderChar(Font& f, uint32_t ch, bool proportional, int code, GlyphSource* sourceOut)
 {
-    FT_Face face = nullptr;
-    FT_UInt index = 0;
-    if (f.Own && (index = FT_Get_Char_Index(f.Own->Ft, ch)) != 0)
-        face = f.Own->Ft;
-    for (size_t k = 0; !face && k < m_faces.size(); ++k)
-        if ((index = FT_Get_Char_Index(m_faces[k]->Ft, ch)) != 0)
-            face = m_faces[k]->Ft;
-    int cell = proportional ? 0 : Advance(f, code);
-    if (!face)
-        return ScnGlyph::Blank(cell);
+    if (sourceOut)
+        *sourceOut = GlyphSource::None;
 
-    FT_Set_Pixel_Sizes(face, 0, FT_UInt(std::max(1L, std::lround(f.Size))));
-    FT_Matrix matrix{
-        FT_Fixed(f.ScaleX * 0x10000),
-        (f.Italic && !(face->style_flags & FT_STYLE_FLAG_ITALIC)) ? FT_Fixed(0x3333) : 0,
-        0,
-        0x10000,
+    struct CandidateFace
+    {
+        FT_Face Ft;
+        GlyphSource Source;
     };
-    FT_Set_Transform(face, &matrix, nullptr);
-    if (FT_Load_Glyph(face, index, FT_LOAD_NO_BITMAP | FT_LOAD_TARGET_NORMAL) != 0)
-        return ScnGlyph::Blank(cell);
-    if (f.Bold && !(face->style_flags & FT_STYLE_FLAG_BOLD))
-        FT_GlyphSlot_Embolden(face->glyph);
-    int ownAdvance = int(std::lround(face->glyph->advance.x / 64.0));
-    int advance = proportional ? ownAdvance : cell;
-    if (FT_Render_Glyph(face->glyph, FT_RENDER_MODE_NORMAL) != 0)
-        return ScnGlyph::Blank(advance);
+    std::vector<CandidateFace> candidates;
+    candidates.reserve(1 + m_overlayFaces.size() + m_systemFaces.size());
+    if (f.Own && f.Own->Ft)
+        candidates.push_back({f.Own->Ft, GlyphSource::Memory});
+    for (const auto& ov : m_overlayFaces)
+        if (ov && ov->Ft)
+            candidates.push_back({ov->Ft, GlyphSource::Overlay});
+    for (const auto& sys : m_systemFaces)
+        if (sys && sys->Ft)
+            candidates.push_back({sys->Ft, GlyphSource::System});
 
-    const FT_Bitmap& bitmap = face->glyph->bitmap;
-    int width = int(bitmap.width), height = int(bitmap.rows);
-    int x0 = width, x1 = -1, y0 = height, y1 = -1;
-    for (int y = 0; y < height; ++y)
-        for (int x = 0; x < width; ++x)
-            if (bitmap.buffer[y * bitmap.pitch + x] != 0)
+    const int cell = proportional ? 0 : Advance(f, code);
+    const bool isSpace = IsWhitespaceCodepoint(ch);
+    std::optional<int> blankAdvance;
+    GlyphSource blankSource = GlyphSource::None;
+
+    for (const auto& cand : candidates)
+    {
+        FT_Face face = cand.Ft;
+        FT_UInt index = FT_Get_Char_Index(face, ch);
+        if (index == 0)
+            continue;
+
+        FT_Set_Pixel_Sizes(face, 0, FT_UInt(std::max(1L, std::lround(f.Size))));
+        FT_Matrix matrix{
+            FT_Fixed(f.ScaleX * 0x10000),
+            (f.Italic && !(face->style_flags & FT_STYLE_FLAG_ITALIC)) ? FT_Fixed(0x3333) : 0,
+            0,
+            0x10000,
+        };
+        FT_Set_Transform(face, &matrix, nullptr);
+        if (FT_Load_Glyph(face, index, FT_LOAD_NO_BITMAP | FT_LOAD_TARGET_NORMAL) != 0)
+            if (FT_Load_Glyph(face, index, FT_LOAD_TARGET_NORMAL) != 0)
+                continue;
+        if (f.Bold && !(face->style_flags & FT_STYLE_FLAG_BOLD))
+            FT_GlyphSlot_Embolden(face->glyph);
+        int ownAdvance = int(std::lround(face->glyph->advance.x / 64.0));
+        int advance = proportional ? ownAdvance : cell;
+        if (FT_Render_Glyph(face->glyph, FT_RENDER_MODE_NORMAL) != 0)
+            continue;
+
+        const FT_Bitmap& bitmap = face->glyph->bitmap;
+        int width = int(bitmap.width), height = int(bitmap.rows);
+        int x0 = width, x1 = -1, y0 = height, y1 = -1;
+        auto sampleAlpha = [&](int x, int y) -> uint8_t {
+            if (bitmap.pixel_mode == FT_PIXEL_MODE_MONO)
             {
-                x0 = std::min(x0, x);
-                x1 = std::max(x1, x);
-                y0 = std::min(y0, y);
-                y1 = std::max(y1, y);
+                const uint8_t* row = bitmap.buffer + y * std::abs(bitmap.pitch);
+                return (row[x >> 3] & (0x80 >> (x & 7))) ? 255 : 0;
             }
-    if (x1 < 0)
-        return ScnGlyph::Blank(advance);
+            return bitmap.buffer[y * std::abs(bitmap.pitch) + x];
+        };
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < width; ++x)
+                if (sampleAlpha(x, y) != 0)
+                {
+                    x0 = std::min(x0, x);
+                    x1 = std::max(x1, x);
+                    y0 = std::min(y0, y);
+                    y1 = std::max(y1, y);
+                }
+        if (x1 < 0)
+        {
+            if (isSpace)
+            {
+                if (sourceOut)
+                    *sourceOut = cand.Source;
+                return ScnGlyph::Blank(advance);
+            }
+            // Non-whitespace codepoint rendered empty (e.g. stub glyph in a subsetted overlay font):
+            // continue trying fallback faces before accepting blank.
+            if (!blankAdvance)
+            {
+                blankAdvance = advance;
+                blankSource = cand.Source;
+            }
+            continue;
+        }
 
-    ScnGlyph glyph;
-    glyph.BlackBoxX = x1 - x0 + 1;
-    glyph.BlackBoxY = y1 - y0 + 1;
-    glyph.Pitch = (glyph.BlackBoxX + 3) & ~3;
-    glyph.Bits.assign(size_t(glyph.Pitch) * size_t(glyph.BlackBoxY), 0);
-    for (int y = 0; y < glyph.BlackBoxY; ++y)
-        for (int x = 0; x < glyph.BlackBoxX; ++x)
-            glyph.Bits[size_t(y * glyph.Pitch + x)] =
-                uint8_t((bitmap.buffer[(y0 + y) * bitmap.pitch + x0 + x] * 64 + 127) / 255);
-    glyph.OriginX = face->glyph->bitmap_left + x0 + (proportional ? 0 : (cell - ownAdvance) / 2);
-    glyph.OriginY = face->glyph->bitmap_top - y0;
-    glyph.CellIncX = int16_t(advance);
-    glyph.CellIncY = 0;
-    return glyph;
+        ScnGlyph glyph;
+        glyph.BlackBoxX = x1 - x0 + 1;
+        glyph.BlackBoxY = y1 - y0 + 1;
+        glyph.Pitch = (glyph.BlackBoxX + 3) & ~3;
+        glyph.Bits.assign(size_t(glyph.Pitch) * size_t(glyph.BlackBoxY), 0);
+        for (int y = 0; y < glyph.BlackBoxY; ++y)
+            for (int x = 0; x < glyph.BlackBoxX; ++x)
+                glyph.Bits[size_t(y * glyph.Pitch + x)] =
+                    uint8_t((sampleAlpha(x0 + x, y0 + y) * 64 + 127) / 255);
+        glyph.OriginX = face->glyph->bitmap_left + x0 + (proportional ? 0 : (cell - ownAdvance) / 2);
+        glyph.OriginY = face->glyph->bitmap_top - y0;
+        glyph.CellIncX = int16_t(advance);
+        glyph.CellIncY = 0;
+        if (sourceOut)
+            *sourceOut = cand.Source;
+        return glyph;
+    }
+
+    if (blankAdvance)
+    {
+        if (sourceOut)
+            *sourceOut = blankSource;
+        return ScnGlyph::Blank(*blankAdvance);
+    }
+    return ScnGlyph::Blank(cell);
 }
 
 int32_t WebFonts::FixedPitchFaces(uint8_t* buffer, int32_t maxCount)

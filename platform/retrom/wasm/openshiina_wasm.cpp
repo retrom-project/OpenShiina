@@ -17,6 +17,7 @@
 #endif
 
 #include "WebFonts.h"
+#include "game/GameData.h"
 #include "io/Binary.h"
 #include "openshiina.h"
 #include "platform/Files.h"
@@ -117,6 +118,11 @@ std::string SaveLeafKey(const std::string& normPath)
     std::string rest = normPath.substr(7);
     size_t slash = rest.rfind('/');
     std::string leaf = (slash == std::string::npos) ? rest : rest.substr(slash + 1);
+    if (leaf.empty() || leaf == "." || leaf == ".." || leaf.find(':') != std::string::npos)
+        return {};
+    for (unsigned char ch : leaf)
+        if (ch < 0x20)
+            return {};
     return LowerAscii(leaf);
 }
 
@@ -142,21 +148,47 @@ public:
         m_gameFiles.clear();
         m_gameDirs.clear();
         m_gameDirs.insert("/game");
+        m_overlayRoots.clear();
+        m_overlayPrefixesLower.clear();
         m_saveFiles.clear();
         m_saveOrder.clear();
         m_nextFileId = 0;
         m_nextSaveVersion = 1;
     }
 
+    bool AddOverlayRoot(const std::string& rawRoot)
+    {
+        try
+        {
+            auto normalized = game::GameData::NormalizeOverlayRoots({rawRoot});
+            if (normalized.empty())
+                return false;
+            std::string root = normalized.front();
+            std::string prefixLower = "/game/" + LowerAscii(root);
+            if (std::find(m_overlayPrefixesLower.begin(), m_overlayPrefixesLower.end(), prefixLower) == m_overlayPrefixesLower.end())
+            {
+                m_overlayRoots.push_back(std::move(root));
+                m_overlayPrefixesLower.push_back(std::move(prefixLower));
+            }
+            return true;
+        }
+        catch (const std::exception&)
+        {
+            return false;
+        }
+    }
+
+    const std::vector<std::string>& OverlayRoots() const { return m_overlayRoots; }
+
     int32_t AddGameFile(const std::string& relPath, int64_t sizeBytes)
     {
+        int32_t id = m_nextFileId++;
         std::string rel = NormalizePath(relPath);
         while (!rel.empty() && rel.front() == '/')
             rel.erase(rel.begin());
         if (rel.empty())
             return -1;
         std::string full = "/game/" + rel;
-        int32_t id = m_nextFileId++;
         m_gameFiles[full] = GameEntry{id, sizeBytes};
         size_t slash = full.find('/', 1);
         while ((slash = full.find('/', slash + 1)) != std::string::npos)
@@ -170,7 +202,7 @@ public:
         size_t slash = key.rfind('/');
         if (slash != std::string::npos)
             key = key.substr(slash + 1);
-        if (key.empty())
+        if (key.empty() || key == "." || key == ".." || key.find(':') != std::string::npos)
             return;
         auto& entry = m_saveFiles[key];
         entry.Data.assign(data, data + size);
@@ -202,7 +234,9 @@ public:
                 return m_saveFiles.find(LowerAscii(rest)) == m_saveFiles.end();
             return false;
         }
-        return m_gameDirs.count(n) != 0;
+        if (!IsVisibleGamePath(n))
+            return false;
+        return FindGameDir(n) != nullptr;
     }
 
     bool IsFile(const std::string& path) override
@@ -215,7 +249,9 @@ public:
             std::string key = SaveLeafKey(n);
             return !key.empty() && m_saveFiles.find(key) != m_saveFiles.end();
         }
-        return m_gameFiles.find(n) != m_gameFiles.end();
+        if (!IsVisibleGamePath(n))
+            return false;
+        return FindGameFile(n) != nullptr;
     }
 
     std::optional<int64_t> FileSize(const std::string& path) override
@@ -233,8 +269,10 @@ public:
             auto it = m_saveFiles.find(key);
             return it == m_saveFiles.end() ? std::nullopt : std::optional<int64_t>(int64_t(it->second.Data.size()));
         }
-        auto it = m_gameFiles.find(n);
-        return it == m_gameFiles.end() ? std::nullopt : std::optional<int64_t>(it->second.Size);
+        if (!IsVisibleGamePath(n))
+            return std::nullopt;
+        const GameEntry* entry = FindGameFile(n);
+        return entry ? std::optional<int64_t>(entry->Size) : std::nullopt;
     }
 
     std::vector<std::string> FileNames(const std::string& folder) override
@@ -263,9 +301,14 @@ public:
                 out.push_back(k);
             return out;
         }
-        std::string prefix = n + "/";
+        if (!IsVisibleGamePath(n))
+            return out;
+        const std::string* canon = FindGameDir(n);
+        if (!canon)
+            return out;
+        std::string prefix = *canon + "/";
         for (const auto& [k, _] : m_gameFiles)
-            if (k.rfind(prefix, 0) == 0 && k.find('/', prefix.size()) == std::string::npos)
+            if (k.rfind(prefix, 0) == 0 && k.find('/', prefix.size()) == std::string::npos && IsVisibleGamePath(k))
                 out.push_back(k.substr(prefix.size()));
         return out;
     }
@@ -279,10 +322,25 @@ public:
             out.push_back("ScnOps");
             return out;
         }
-        std::string prefix = n + "/";
+        if (!IsVisibleGamePath(n))
+            return out;
+        const std::string* canon = FindGameDir(n);
+        if (!canon)
+            return out;
+        std::string prefix = *canon + "/";
         for (const auto& d : m_gameDirs)
+        {
             if (d.rfind(prefix, 0) == 0 && d.find('/', prefix.size()) == std::string::npos)
-                out.push_back(d.substr(prefix.size()));
+            {
+                std::string name = d.substr(prefix.size());
+                // Base "/game" discovery must NEVER expose ".retrom".
+                if (*canon == "/game" && LowerAscii(name) == ".retrom")
+                    continue;
+                if (!IsVisibleGamePath(d))
+                    continue;
+                out.push_back(std::move(name));
+            }
+        }
         return out;
     }
 
@@ -310,15 +368,17 @@ public:
             std::memcpy(dst, it->second.Data.data() + offset, avail);
             return avail;
         }
-        auto it = m_gameFiles.find(n);
-        if (it == m_gameFiles.end() || offset >= it->second.Size)
+        if (!IsVisibleGamePath(n))
             return 0;
-        uint32_t avail = static_cast<uint32_t>(std::min<int64_t>(count, it->second.Size - offset));
+        const GameEntry* entry = FindGameFile(n);
+        if (!entry || offset >= entry->Size)
+            return 0;
+        uint32_t avail = static_cast<uint32_t>(std::min<int64_t>(count, entry->Size - offset));
         uint32_t done = 0;
         while (done < avail)
         {
             uint32_t chunk = std::min<uint32_t>(avail - done, 4194304u);
-            uint32_t got = js_read_game_range(it->second.FileId, static_cast<double>(offset + done), dst + done, chunk);
+            uint32_t got = js_read_game_range(entry->FileId, static_cast<double>(offset + done), dst + done, chunk);
             done += got;
             if (got < chunk)
                 break;
@@ -372,6 +432,54 @@ public:
     bool CreateDirectories(const std::string&) override { return true; }
 
 private:
+    bool IsRetromGamePath(const std::string& normPath) const
+    {
+        if (normPath.rfind("/game/", 0) != 0)
+            return false;
+        std::string lower = LowerAscii(normPath);
+        return lower == "/game/.retrom" || lower.rfind("/game/.retrom/", 0) == 0;
+    }
+
+    bool IsInActiveOverlay(const std::string& normPath) const
+    {
+        if (m_overlayPrefixesLower.empty())
+            return false;
+        std::string lower = LowerAscii(normPath);
+        for (const auto& prefix : m_overlayPrefixesLower)
+        {
+            if (lower == prefix || (lower.size() > prefix.size() && lower.rfind(prefix, 0) == 0 && lower[prefix.size()] == '/'))
+                return true;
+        }
+        return false;
+    }
+
+    bool IsVisibleGamePath(const std::string& normPath) const
+    {
+        return !IsRetromGamePath(normPath) || IsInActiveOverlay(normPath);
+    }
+
+    const std::string* FindGameDir(const std::string& normPath) const
+    {
+        if (auto it = m_gameDirs.find(normPath); it != m_gameDirs.end())
+            return &*it;
+        std::string lower = LowerAscii(normPath);
+        for (const auto& d : m_gameDirs)
+            if (LowerAscii(d) == lower)
+                return &d;
+        return nullptr;
+    }
+
+    const GameEntry* FindGameFile(const std::string& normPath) const
+    {
+        if (auto it = m_gameFiles.find(normPath); it != m_gameFiles.end())
+            return &it->second;
+        std::string lower = LowerAscii(normPath);
+        for (const auto& [k, v] : m_gameFiles)
+            if (LowerAscii(k) == lower)
+                return &v;
+        return nullptr;
+    }
+
     const EmbeddedDataRecord* FindEmbedded(const std::string& normPath) const
     {
         for (size_t i = 0; i < kEmbeddedDataCount; ++i)
@@ -408,6 +516,8 @@ private:
 
     std::map<std::string, GameEntry> m_gameFiles;
     std::set<std::string> m_gameDirs;
+    std::vector<std::string> m_overlayRoots;
+    std::vector<std::string> m_overlayPrefixesLower;
     std::map<std::string, SaveEntry> m_saveFiles;
     std::vector<std::string> m_saveOrder;
     std::map<std::string, Bytes> m_dataCache;
@@ -436,9 +546,27 @@ EMSCRIPTEN_KEEPALIVE void osi_vfs_reset()
         os_destroy(g_engine);
         g_engine = nullptr;
     }
+    g_fonts.reset();
     g_vfs.Reset();
     Files::SetVirtualFs(&g_vfs);
     g_firstFrame = true;
+}
+
+EMSCRIPTEN_KEEPALIVE int32_t osi_vfs_add_overlay_root(const char* relPrefix)
+{
+    if (!relPrefix)
+        return 0;
+    return g_vfs.AddOverlayRoot(relPrefix) ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int32_t osi_vfs_is_file(const char* path)
+{
+    return (path && g_vfs.IsFile(path)) ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int32_t osi_vfs_is_dir(const char* path)
+{
+    return (path && g_vfs.IsDirectory(path)) ? 1 : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE int32_t osi_vfs_add_game_file(const char* relPath, double sizeBytes)
@@ -460,6 +588,20 @@ EMSCRIPTEN_KEEPALIVE int32_t osi_font_load(const uint8_t* data, int32_t size)
     if (!g_fonts)
         g_fonts = std::make_unique<WebFonts>();
     return g_fonts->LoadSystemFont(data, static_cast<size_t>(std::max(0, size))) ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int32_t osi_font_load_overlay(const uint8_t* data, int32_t size)
+{
+    if (!g_fonts)
+        g_fonts = std::make_unique<WebFonts>();
+    return g_fonts->LoadOverlayFont(data, static_cast<size_t>(std::max(0, size))) ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int32_t osi_font_probe_char(uint32_t codepoint, int32_t sizePx)
+{
+    if (!g_fonts)
+        return 0;
+    return static_cast<int32_t>(g_fonts->ProbeChar(codepoint, sizePx));
 }
 
 EMSCRIPTEN_KEEPALIVE int32_t osi_create(const char* textEncoding)
@@ -512,7 +654,14 @@ EMSCRIPTEN_KEEPALIVE int32_t osi_create(const char* textEncoding)
     };
 
     char err[1024] = {};
-    g_engine = os_create(OS_VERSION, &cb, "/data", "/game", "/saves", err, sizeof(err));
+    const auto& overlayRoots = g_vfs.OverlayRoots();
+    std::vector<const char*> overlayPtrs;
+    overlayPtrs.reserve(overlayRoots.size());
+    for (const auto& root : overlayRoots)
+        overlayPtrs.push_back(root.c_str());
+    g_engine = os_create_ex(OS_VERSION, &cb, "/data", "/game", "/saves",
+                            overlayPtrs.empty() ? nullptr : overlayPtrs.data(), int32_t(overlayPtrs.size()),
+                            err, sizeof(err));
     if (!g_engine)
     {
         g_lastError = err[0] ? err : "Failed to initialize OpenShiina engine.";

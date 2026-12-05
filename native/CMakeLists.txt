@@ -376,6 +376,9 @@ else()
     endif()    # kernelcheck: the vector rows (VectorRows.h, SSE2 / NEON / AVX2) against their plain loops
     add_executable(kernelcheck tools/kernelcheck/main.cpp)
     target_link_libraries(kernelcheck PRIVATE openshiina_core)
+    # overlaycheck: .retrom/ patch overlay isolation, precedence, and multi-encoding archive lookup
+    add_executable(overlaycheck tools/overlaycheck/main.cpp)
+    target_link_libraries(overlaycheck PRIVATE openshiina_core)
     # routinecheck: the x86 routines' signatures against the C# player's (ScnTools routines)
     add_executable(routinecheck tools/routinecheck/main.cpp)
     target_link_libraries(routinecheck PRIVATE openshiina_core)

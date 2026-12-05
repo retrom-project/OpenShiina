@@ -42,35 +42,46 @@ namespace {
 
 std::string Utf8(const std::string& raw) { return Text::ToUtf8(raw); }
 
+std::string Cp932Utf8(const std::string& raw)
+{
+    return Text::GetActiveEncoding() == Text::Encoding::Cp932 ? std::string() : Text::Cp932ToUtf8(raw);
+}
+
 Text::Encoding DetectGameEncoding(game::GameData& data)
 {
     Text::Encoding hint = Text::Encoding::Auto;
-    const std::string& folder = data.Folder();
-    for (const auto& name : Files::FileNames(folder))
+    std::vector<std::string> scanFolders = data.OverlayFolders();
+    scanFolders.push_back(data.Folder());
+    for (const std::string& folder : scanFolders)
     {
-        std::string folded = Text::FoldCase(name);
-        if (folded.size() > 10 && folded.compare(folded.size() - 10, 10, ".LE.CONFIG") == 0)
+        if (hint != Text::Encoding::Auto)
+            break;
+        for (const auto& name : Files::FileNames(folder))
         {
-            Bytes b;
-            if (Files::ReadAll(Files::Combine(folder, name), b))
+            std::string folded = Text::FoldCase(name);
+            if (folded.size() > 10 && folded.compare(folded.size() - 10, 10, ".LE.CONFIG") == 0)
             {
-                std::string s(reinterpret_cast<const char*>(b.data()), b.size());
-                if (s.find("950") != std::string::npos || s.find("zh-TW") != std::string::npos || s.find("zh-HK") != std::string::npos)
-                    hint = Text::Encoding::Big5;
-                else if (s.find("936") != std::string::npos || s.find("zh-CN") != std::string::npos)
-                    hint = Text::Encoding::Gbk;
-                else if (s.find("932") != std::string::npos || s.find("ja-JP") != std::string::npos)
-                    hint = Text::Encoding::Cp932;
+                Bytes b;
+                if (Files::ReadAll(Files::Combine(folder, name), b))
+                {
+                    std::string s(reinterpret_cast<const char*>(b.data()), b.size());
+                    if (s.find("950") != std::string::npos || s.find("zh-TW") != std::string::npos || s.find("zh-HK") != std::string::npos)
+                        hint = Text::Encoding::Big5;
+                    else if (s.find("936") != std::string::npos || s.find("zh-CN") != std::string::npos)
+                        hint = Text::Encoding::Gbk;
+                    else if (s.find("932") != std::string::npos || s.find("ja-JP") != std::string::npos)
+                        hint = Text::Encoding::Cp932;
+                }
             }
-        }
-        else if (folded == "SYS.INI")
-        {
-            Bytes b;
-            if (Files::ReadAll(Files::Combine(folder, name), b))
+            else if (folded == "SYS.INI")
             {
-                std::string s(reinterpret_cast<const char*>(b.data()), b.size());
-                if (s.find("-GB5") != std::string::npos || s.find("Big5") != std::string::npos || s.find("BIG5") != std::string::npos)
-                    hint = Text::Encoding::Big5;
+                Bytes b;
+                if (Files::ReadAll(Files::Combine(folder, name), b))
+                {
+                    std::string s(reinterpret_cast<const char*>(b.data()), b.size());
+                    if (s.find("-GB5") != std::string::npos || s.find("Big5") != std::string::npos || s.find("BIG5") != std::string::npos)
+                        hint = Text::Encoding::Big5;
+                }
             }
         }
     }
@@ -285,11 +296,34 @@ public:
             m_callbacks.log(m_callbacks.user, line.c_str());
     }
 
-    bool ReadFile(const std::string& name, Bytes& data) override { return m_data.Read(Slashes(Utf8(name)), data); }
-    std::optional<int64_t> ArchiveFileSize(const std::string& name) override { return m_data.Size(Slashes(Utf8(name))); }
+    bool ReadFile(const std::string& name, Bytes& data) override
+    {
+        std::string active = Slashes(Utf8(name));
+        std::string cp932 = Cp932Utf8(name);
+        if (!cp932.empty())
+            cp932 = Slashes(std::move(cp932));
+        return m_data.ReadWithEncodingFallback(active, cp932, name, data);
+    }
+    std::optional<int64_t> ArchiveFileSize(const std::string& name) override
+    {
+        std::string active = Slashes(Utf8(name));
+        std::string cp932 = Cp932Utf8(name);
+        if (!cp932.empty())
+            cp932 = Slashes(std::move(cp932));
+        return m_data.SizeWithEncodingFallback(active, cp932, name);
+    }
     std::optional<int64_t> ArchiveFileSize(const std::string& archive, const std::string& name) override
     {
-        return m_data.Size(Utf8(archive), Slashes(Utf8(name)));
+        std::string active = Slashes(Utf8(name));
+        std::string cp932 = Cp932Utf8(name);
+        if (!cp932.empty())
+            cp932 = Slashes(std::move(cp932));
+        if (auto sz = m_data.SizeWithEncodingFallback(Utf8(archive), active, cp932, name))
+            return sz;
+        std::string arcCp932 = Cp932Utf8(archive);
+        if (!arcCp932.empty())
+            return m_data.SizeWithEncodingFallback(arcCp932, active, cp932, name);
+        return std::nullopt;
     }
     std::vector<std::string> ArchiveFileNames(const std::string& extension) override
     {
@@ -298,14 +332,20 @@ public:
             names.push_back(Text::Utf8ToCp932(name));
         return names;
     }
-    bool MountArchive(const std::string& archive, bool mounted) override { return m_data.Mount(Utf8(archive), mounted); }
+    bool MountArchive(const std::string& archive, bool mounted) override
+    {
+        if (m_data.Mount(Utf8(archive), mounted))
+            return true;
+        std::string arcCp932 = Cp932Utf8(archive);
+        return !arcCp932.empty() && m_data.Mount(arcCp932, mounted);
+    }
     bool ExecutableCopy(const std::string& name, Bytes& data) override { return m_data.ExecutableCopy(LooseFileSize(name), data); }
 
     bool ReadLooseFile(const std::string& name, Bytes& data) override
     {
         if (auto other = Translated(name))
             return !other->empty() && Files::ReadAll(*other, data);
-        auto path = m_data.LooseFile(Utf8(name));
+        auto path = m_data.LooseFileWithFallback(Utf8(name), Cp932Utf8(name));
         return path && Files::ReadAll(*path, data);
     }
 
@@ -317,7 +357,7 @@ public:
                 return nullptr;
             try { return std::make_unique<ArcView>(*other); } catch (...) { return nullptr; }
         }
-        auto path = m_data.LooseFile(Utf8(name));
+        auto path = m_data.LooseFileWithFallback(Utf8(name), Cp932Utf8(name));
         if (!path || !Files::IsFile(*path))
             return nullptr;
         try { return std::make_unique<ArcView>(*path); } catch (...) { return nullptr; }
@@ -335,7 +375,7 @@ public:
         Bytes bytes;
         if (Text::EqualsIgnoreCase(Utf8(name), "RIO.INI"))
             return ReadLooseFile(name, bytes) ? std::optional<int64_t>(int64_t(bytes.size())) : std::nullopt;
-        auto path = m_data.LooseFile(Utf8(name));
+        auto path = m_data.LooseFileWithFallback(Utf8(name), Cp932Utf8(name));
         if (!path)
             return std::nullopt;
         return Files::FileSize(*path);
@@ -356,18 +396,28 @@ public:
     }
 
     std::string SaveFolder() override { return m_saves; }
-    bool ReadSaveFile(const std::string& name, Bytes& data) override { return Files::ReadAll(SavePath(name), data); }
+    bool ReadSaveFile(const std::string& name, Bytes& data) override
+    {
+        std::string p = SavePath(name);
+        return !p.empty() && Files::ReadAll(p, data);
+    }
 
     void WriteSaveFile(const std::string& name, const Bytes& bytes) override
     {
-        Files::WriteAll(SavePath(name), bytes.data(), bytes.size());
+        std::string p = SavePath(name);
+        if (p.empty())
+            return;
+        Files::WriteAll(p, bytes.data(), bytes.size());
         if (m_callbacks.on_save_write)
             m_callbacks.on_save_write(m_callbacks.user, Files::FileName(Utf8(name)).c_str(), 1, int32_t(bytes.size()));
     }
 
     void DeleteSaveFile(const std::string& name) override
     {
-        Files::Remove(SavePath(name));
+        std::string p = SavePath(name);
+        if (p.empty())
+            return;
+        Files::Remove(p);
         if (m_callbacks.on_save_write)
             m_callbacks.on_save_write(m_callbacks.user, Files::FileName(Utf8(name)).c_str(), 2, 0);
     }
@@ -375,7 +425,7 @@ public:
     bool MoveSaveFile(const std::string& from, const std::string& to) override
     {
         std::string source = SavePath(from), target = SavePath(to);
-        if (!Files::IsFile(source) || Files::IsFile(target))
+        if (source.empty() || target.empty() || !Files::IsFile(source) || Files::IsFile(target))
             return false;
         bool ok = Files::Rename(source, target);
         if (ok && m_callbacks.on_save_write)
@@ -436,7 +486,16 @@ public:
     std::string Translation;
 
 private:
-    std::string SavePath(const std::string& name) { return Files::Combine(m_saves, Files::FileName(Utf8(name))); }
+    std::string SavePath(const std::string& name)
+    {
+        std::string leaf = Files::FileName(Utf8(name));
+        if (leaf.empty() || leaf == "." || leaf == ".." || leaf.find(':') != std::string::npos)
+            return {};
+        for (unsigned char ch : leaf)
+            if (ch < 0x20)
+                return {};
+        return Files::Combine(m_saves, leaf);
+    }
 
     /// A file of the game folder's translation folder as Translation has it: none when it is not one of
     /// those or Translation is empty, an empty path when there is none to read.
@@ -511,12 +570,31 @@ int32_t os_version(void) { return OS_VERSION; }
 os_engine* os_create(int32_t version, const os_callbacks* callbacks, const char* data_folder, const char* game_folder,
                      const char* saves_root, char* error, int32_t error_size)
 {
+    return os_create_ex(version, callbacks, data_folder, game_folder, saves_root, nullptr, 0, error, error_size);
+}
+
+os_engine* os_create_ex(int32_t version, const os_callbacks* callbacks, const char* data_folder, const char* game_folder,
+                        const char* saves_root, const char* const* overlay_roots, int32_t overlay_count,
+                        char* error, int32_t error_size)
+{
     try
     {
         if (version != OS_VERSION)
             throw std::runtime_error(std::format("This engine library is version {}, the player was built for {}.", OS_VERSION, version));
         if (!data_folder || !game_folder || !saves_root)
             throw std::runtime_error("The data, game and saves folders are needed.");
+        if (overlay_count < 0 || (overlay_count > 0 && !overlay_roots))
+            throw std::runtime_error("Invalid overlay roots argument.");
+        std::vector<std::string> rawOverlayRoots;
+        rawOverlayRoots.reserve(size_t(overlay_count));
+        for (int32_t i = 0; i < overlay_count; ++i)
+        {
+            if (!overlay_roots[i])
+                throw std::runtime_error("Null overlay root entry.");
+            rawOverlayRoots.emplace_back(overlay_roots[i]);
+        }
+        std::vector<std::string> normalizedOverlays = game::GameData::NormalizeOverlayRoots(rawOverlayRoots);
+
         os_callbacks copied{};
         if (callbacks)
             std::memcpy(&copied, callbacks, std::min(sizeof copied, size_t(std::max(0, callbacks->size))));
@@ -551,7 +629,7 @@ os_engine* os_create(int32_t version, const os_callbacks* callbacks, const char*
             throw std::runtime_error("The game was not recognised.");
 
         auto engine = std::make_unique<os_engine>();
-        engine->Data = game::GameData::Open(game_folder, scheme);
+        engine->Data = game::GameData::Open(game_folder, scheme, normalizedOverlays);
         engine->ResolvedEncoding = DetectGameEncoding(*engine->Data);
         Text::SetActiveEncoding(engine->ResolvedEncoding);
         engine->Setup = game::GameSetup::Read(*engine->Data, saves_root);

@@ -22,6 +22,8 @@ struct Entry
 {
     /// The name as UTF-8 (the archive keeps it as code page 932).
     std::string Name;
+    /// The raw NUL-terminated entry name bytes as stored in the archive index.
+    std::string RawName;
     std::string Type;
     int64_t Offset = -1;
     uint32_t Size = 0;

@@ -120,6 +120,13 @@ OS_API int32_t os_version(void);
 OS_API os_engine* os_create(int32_t version, const os_callbacks* callbacks, const char* data_folder, const char* game_folder,
                             const char* saves_root, char* error, int32_t error_size);
 
+/* Extended game startup with ordered safe POSIX relative overlay roots (e.g. ".retrom/patches/chs").
+ * When overlay_roots is null or overlay_count <= 0, behaves identically to os_create with zero
+ * visibility of .retrom/ files. */
+OS_API os_engine* os_create_ex(int32_t version, const os_callbacks* callbacks, const char* data_folder, const char* game_folder,
+                               const char* saves_root, const char* const* overlay_roots, int32_t overlay_count,
+                               char* error, int32_t error_size);
+
 /* The engine and its threads stopped; when it was the last engine, the routines' thread pool too,
  * so the library can be unloaded. Null is passed over. */
 OS_API void os_destroy(os_engine* engine);

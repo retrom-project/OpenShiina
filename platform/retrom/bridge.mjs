@@ -12,7 +12,145 @@ export const abi = "openshiina-host-v1";
 const HTTP_BLOCK_LIMIT = 262144; // 256 KiB aligned with retrom-runtime archiveFetchPolicy
 const READ_MAILBOX_LIMIT = 16 * HTTP_BLOCK_LIMIT; // 4 MiB bounded sync read mailbox
 const MAX_PARALLEL_READ_BLOCKS = 4; // matches retrom-runtime BlockScheduler active limit
+const MAX_OVERLAY_FONT_BYTES = 64 * 1024 * 1024;
 const DIALOG_TEXT_BYTES = 16384;
+
+function normalizeSafeRelativePath(value, code) {
+  if (typeof value !== "string") throw new Error(code);
+  const normalized = value.trim().replaceAll("\\", "/");
+  if (
+    !normalized ||
+    normalized.startsWith("/") ||
+    normalized.endsWith("/") ||
+    normalized.includes("\0") ||
+    normalized.includes(":")
+  ) {
+    throw new Error(code);
+  }
+  for (const part of normalized.split("/")) {
+    if (!part || part === "." || part === "..") throw new Error(code);
+  }
+  return normalized;
+}
+
+function normalizeOverlayRoots(raw) {
+  if (raw == null) return [];
+  if (!Array.isArray(raw)) throw new Error("OPENSHIINA_OVERLAY_ROOTS_INVALID");
+  const out = [];
+  const seen = new Set();
+  for (const entry of raw) {
+    const normalized = normalizeSafeRelativePath(entry, "OPENSHIINA_OVERLAY_ROOTS_INVALID");
+    const lower = normalized.toLowerCase();
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
+function isRuntimeMetadataPath(filePath) {
+  if (typeof filePath !== "string") return false;
+  const lower = filePath.replaceAll("\\", "/").toLowerCase();
+  const first = lower.split("/").find(part => part && part !== ".");
+  return first === ".retrom";
+}
+
+function isWithinOverlayRoot(filePath, overlayPrefixes) {
+  if (typeof filePath !== "string" || overlayPrefixes.length === 0) return false;
+  const lower = filePath.replaceAll("\\", "/").toLowerCase();
+  for (const prefix of overlayPrefixes) {
+    if (lower.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+function filterVisibleFiles(files, overlayRoots) {
+  if (!Array.isArray(files)) return [];
+  const overlayPrefixes = overlayRoots.map(root => `${root.toLowerCase()}/`);
+  return files.filter(file => {
+    if (!file || typeof file.path !== "string") return false;
+    if (isRuntimeMetadataPath(file.path) && !isWithinOverlayRoot(file.path, overlayPrefixes)) {
+      return false;
+    }
+    return true;
+  });
+}
+
+async function readBoundedSpan(readFile, filePath, offset, length, dst, isAborted, mismatchCode) {
+  const startBlock = Math.floor(offset / HTTP_BLOCK_LIMIT);
+  const endBlock = Math.floor((offset + length - 1) / HTTP_BLOCK_LIMIT);
+  if (length <= HTTP_BLOCK_LIMIT && startBlock === endBlock) {
+    const res = readFile(filePath, offset, length);
+    const bytes = res && typeof res.then === "function" ? await res : res;
+    if (isAborted()) return false;
+    const view = toUint8ArrayView(bytes);
+    if (!view || view.byteLength !== length) {
+      throw new Error(mismatchCode);
+    }
+    dst.set(view, 0);
+    return true;
+  }
+
+  // Split contiguous multi-block spans along 256 KiB block boundaries and fetch up to
+  // 4 bounded <= 256 KiB blocks concurrently to saturate retrom-runtime's BlockScheduler.
+  const slices = [];
+  const endOffset = offset + length;
+  for (let cur = offset; cur < endOffset; ) {
+    const nextBoundary = (Math.floor(cur / HTTP_BLOCK_LIMIT) + 1) * HTTP_BLOCK_LIMIT;
+    const sliceLen = Math.min(endOffset - cur, nextBoundary - cur, HTTP_BLOCK_LIMIT);
+    slices.push({offset: cur, length: sliceLen, dstOffset: cur - offset});
+    cur += sliceLen;
+  }
+  let nextSlice = 0;
+  const workerCount = Math.min(MAX_PARALLEL_READ_BLOCKS, slices.length);
+  const workers = Array.from({length: workerCount}, async () => {
+    while (!isAborted()) {
+      const idx = nextSlice++;
+      if (idx >= slices.length) return;
+      const slice = slices[idx];
+      const res = readFile(filePath, slice.offset, slice.length);
+      const bytes = res && typeof res.then === "function" ? await res : res;
+      if (isAborted()) return;
+      const view = toUint8ArrayView(bytes);
+      if (!view || view.byteLength !== slice.length) {
+        throw new Error(mismatchCode);
+      }
+      dst.set(view, slice.dstOffset);
+    }
+  });
+  await Promise.all(workers);
+  return !isAborted();
+}
+
+async function readOverlayFont(visibleFiles, readFile, overlayRoots, overlayFontPath, isAborted) {
+  if (overlayFontPath == null || overlayFontPath === "") return null;
+  const normalized = normalizeSafeRelativePath(overlayFontPath, "OPENSHIINA_OVERLAY_FONT_INVALID");
+  const overlayPrefixes = overlayRoots.map(root => `${root.toLowerCase()}/`);
+  if (isRuntimeMetadataPath(normalized) && !isWithinOverlayRoot(normalized, overlayPrefixes)) {
+    throw new Error("OPENSHIINA_OVERLAY_FONT_INVALID");
+  }
+  const lower = normalized.toLowerCase();
+  const file = visibleFiles.find(entry => entry && entry.path.replaceAll("\\", "/").toLowerCase() === lower);
+  if (!file || !Number.isSafeInteger(file.sizeBytes) || file.sizeBytes <= 0) {
+    throw new Error("OPENSHIINA_OVERLAY_FONT_NOT_FOUND");
+  }
+  if (file.sizeBytes > MAX_OVERLAY_FONT_BYTES) {
+    throw new Error("OPENSHIINA_OVERLAY_FONT_TOO_LARGE");
+  }
+  const out = new Uint8Array(file.sizeBytes);
+  const ok = await readBoundedSpan(
+    readFile,
+    file.path,
+    0,
+    file.sizeBytes,
+    out,
+    isAborted,
+    "OPENSHIINA_OVERLAY_FONT_READ_FAILED",
+  );
+  if (!ok) return null;
+  return out.buffer;
+}
 
 async function rgbaToPngBlob(canvas, rgbaBuffer, width, height) {
   const imageData = new ImageData(new Uint8ClampedArray(rgbaBuffer), width, height);
@@ -45,6 +183,9 @@ export async function create(options) {
   if (!globalThis.crossOriginIsolated || typeof SharedArrayBuffer !== "function") {
     throw new Error("OPENSHIINA_ISOLATION_REQUIRED");
   }
+  const overlayRoots = normalizeOverlayRoots(options.overlayRoots);
+  const visibleFiles = filterVisibleFiles(files, overlayRoots);
+  const overlayFontPath = options.overlayFontPath ?? null;
 
   // Bounded 4 MiB sync read mailbox: [state, length, completedEngineFrames, 0] + 4 MiB payload
   const readShared = new SharedArrayBuffer(16 + READ_MAILBOX_LIMIT);
@@ -132,7 +273,7 @@ export async function create(options) {
           canvas.style.cursor = message.shown ? "" : "none";
         } else if (message.type === "read") {
           try {
-            const file = files[message.file];
+            const file = visibleFiles[message.file];
             if (
               !file ||
               !Number.isSafeInteger(message.offset) ||
@@ -144,46 +285,16 @@ export async function create(options) {
             ) {
               throw new Error("OPENSHIINA_READ_INVALID");
             }
-            if (message.length <= HTTP_BLOCK_LIMIT) {
-              const res = readFile(file.path, message.offset, message.length);
-              const bytes = res && typeof res.then === "function" ? await res : res;
-              if (stopped || Atomics.load(readState, 0) !== 1) return;
-              const view = toUint8ArrayView(bytes);
-              if (!view || view.byteLength !== message.length) {
-                throw new Error("OPENSHIINA_READ_LENGTH_MISMATCH");
-              }
-              readData.set(view, 0);
-            } else {
-              // Split contiguous multi-block spans along 256 KiB block boundaries and fetch up to
-              // 4 bounded <= 256 KiB blocks concurrently to saturate retrom-runtime's BlockScheduler.
-              const slices = [];
-              const endOffset = message.offset + message.length;
-              for (let cur = message.offset; cur < endOffset; ) {
-                const nextBoundary = (Math.floor(cur / HTTP_BLOCK_LIMIT) + 1) * HTTP_BLOCK_LIMIT;
-                const sliceLen = Math.min(endOffset - cur, nextBoundary - cur, HTTP_BLOCK_LIMIT);
-                slices.push({offset: cur, length: sliceLen, dstOffset: cur - message.offset});
-                cur += sliceLen;
-              }
-              let nextSlice = 0;
-              const workerCount = Math.min(MAX_PARALLEL_READ_BLOCKS, slices.length);
-              const workers = Array.from({length: workerCount}, async () => {
-                while (!stopped && Atomics.load(readState, 0) === 1) {
-                  const idx = nextSlice++;
-                  if (idx >= slices.length) return;
-                  const slice = slices[idx];
-                  const res = readFile(file.path, slice.offset, slice.length);
-                  const bytes = res && typeof res.then === "function" ? await res : res;
-                  if (stopped || Atomics.load(readState, 0) !== 1) return;
-                  const view = toUint8ArrayView(bytes);
-                  if (!view || view.byteLength !== slice.length) {
-                    throw new Error("OPENSHIINA_READ_LENGTH_MISMATCH");
-                  }
-                  readData.set(view, slice.dstOffset);
-                }
-              });
-              await Promise.all(workers);
-              if (stopped || Atomics.load(readState, 0) !== 1) return;
-            }
+            const completed = await readBoundedSpan(
+              readFile,
+              file.path,
+              message.offset,
+              message.length,
+              readData,
+              () => stopped || Atomics.load(readState, 0) !== 1,
+              "OPENSHIINA_READ_LENGTH_MISMATCH",
+            );
+            if (!completed) return;
             Atomics.store(readState, 1, message.length);
             Atomics.store(readState, 0, 2);
             Atomics.notify(readState, 0);
@@ -252,9 +363,14 @@ export async function create(options) {
     });
     void ready.catch(() => {});
 
-    const fontResponse = await fetch(options.fontURL);
-    if (!fontResponse.ok) throw new Error("OPENSHIINA_FONT_LOAD_FAILED");
-    const font = await fontResponse.arrayBuffer();
+    const [font, overlayFont] = await Promise.all([
+      (async () => {
+        const fontResponse = await fetch(options.fontURL);
+        if (!fontResponse.ok) throw new Error("OPENSHIINA_FONT_LOAD_FAILED");
+        return await fontResponse.arrayBuffer();
+      })(),
+      readOverlayFont(visibleFiles, readFile, overlayRoots, overlayFontPath, () => stopped),
+    ]);
 
     audio = await openAudio(options.audioWorkletURL);
     disposeInput = attachInput(
@@ -264,10 +380,14 @@ export async function create(options) {
     );
 
     const offscreen = canvas.transferControlToOffscreen();
+    const transfer = [offscreen, font, audio.port];
+    if (overlayFont) transfer.push(overlayFont);
     worker.postMessage(
       {
         type: "start",
-        files,
+        files: visibleFiles,
+        overlayRoots,
+        overlayFont,
         canvas: offscreen,
         readShared,
         dialogShared,
@@ -279,7 +399,7 @@ export async function create(options) {
         sampleRate: audio.sampleRate,
         audioPort: audio.port,
       },
-      [offscreen, font, audio.port],
+      transfer,
     );
 
     await ready;

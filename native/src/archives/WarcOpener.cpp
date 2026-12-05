@@ -654,6 +654,8 @@ std::unique_ptr<WarcArchive> WarcOpener::TryOpen(std::unique_ptr<ArcView> file, 
             throw InvalidDataError("Unexpected end of the index");
         const uint8_t* record = index.data() + pos;
         Entry entry;
+        const uint8_t* nameEnd = std::find(record, record + nameSize, uint8_t(0));
+        entry.RawName.assign(reinterpret_cast<const char*>(record), size_t(nameEnd - record));
         entry.Name = Text::CString(record, nameSize);
         entry.IsWarc = true;
         entry.Offset = LittleEndian::ToUInt32(record + nameSize);
@@ -701,7 +703,10 @@ std::unique_ptr<WarcArchive> WarcOpener::TryOpenForest(std::unique_ptr<ArcView> 
     for (size_t i = 0, pos = 0; i < count; ++i, pos += 0x18)
     {
         Entry entry;
-        entry.Name = Text::CString(index.data() + pos, 0x10);
+        const uint8_t* recName = index.data() + pos;
+        const uint8_t* recNameEnd = std::find(recName, recName + 0x10, uint8_t(0));
+        entry.RawName.assign(reinterpret_cast<const char*>(recName), size_t(recNameEnd - recName));
+        entry.Name = Text::CString(recName, 0x10);
         entry.Offset = LittleEndian::ToUInt32(index.data() + pos + 0x10);
         entry.Size = LittleEndian::ToUInt32(index.data() + pos + 0x14);
         if (!entry.CheckPlacement(file->MaxOffset()))
