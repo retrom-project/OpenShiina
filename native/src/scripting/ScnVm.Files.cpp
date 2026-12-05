@@ -103,18 +103,30 @@ std::optional<std::string> ScnVm::IniString(const std::string& file, const std::
     return std::nullopt;
 }
 
+std::string StripLeadingDotSlash(std::string path)
+{
+    while (path.size() >= 2 && path[0] == '.' && path[1] == '\\')
+        path.erase(0, 2);
+    return path;
+}
+
 void ScnVm::FolderMade(const std::string& path)
 {
-    std::string folder = TrimEndSeparators(Slashes(path));
+    std::string folder = StripLeadingDotSlash(TrimEndSeparators(Slashes(path)));
     if (folder.empty() || SjisFind(folder, ':') != std::string::npos || folder.front() == '\\')
         return;
-    // no ".." among its parts
+    // no ".", "..", or reserved ".retrom" among its parts
     size_t start = 0;
+    bool firstPart = true;
     while (start <= folder.size())
     {
         size_t end = SjisFind(folder, '\\', start);
-        if (folder.substr(start, end == std::string::npos ? std::string::npos : end - start) == "..")
+        std::string part = folder.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        if (part.empty() || part == "." || part == "..")
             return;
+        if (firstPart && SjisEqualsIgnoreCase(part, ".retrom"))
+            return;
+        firstPart = false;
         if (end == std::string::npos)
             break;
         start = end + 1;
@@ -127,7 +139,7 @@ void ScnVm::FolderMade(const std::string& path)
 
 bool ScnVm::InMadeFolder(const std::string& path, bool folderItself)
 {
-    std::string p = Slashes(path);
+    std::string p = StripLeadingDotSlash(Slashes(path));
     for (const auto& folder : m_madeFolders)
         if (folderItself ? SjisEqualsIgnoreCase(TrimEndSeparators(p), folder) : SjisStartsWithIgnoreCase(p, folder + "\\"))
             return true;
@@ -330,11 +342,37 @@ bool ScnVm::WriteScriptFile(const std::string& path, const openshiina::Bytes& da
     auto p = ResolvePath(path);
     if (!p || !p->Save)
     {
-        // A bare file name, which the engine writes into its current folder, the game's (Deco's and
-        // Sabae no Ou's EFCLIB log to EFCDBG.TXT in every effect): into the save folder instead
-        if (path.empty() || path.find_first_of("\\/:") != std::string::npos)
+        // A bare file name or safe relative custom save subdir (e.g. "savedata_cn\save01.dat"
+        // written by a patch script): never write to the read-only game folder; sandbox safely
+        // inside the isolated host save folder instead.
+        std::string norm = StripLeadingDotSlash(Slashes(path));
+        if (norm.empty() || SjisFind(norm, ':') != std::string::npos || norm.front() == '\\' || norm.back() == '\\')
             return false;
-        WriteSave(path, data);
+        size_t start = 0;
+        bool firstPart = true;
+        while (start <= norm.size())
+        {
+            size_t end = SjisFind(norm, '\\', start);
+            std::string part = norm.substr(start, end == std::string::npos ? std::string::npos : end - start);
+            if (part.empty() || part == "." || part == "..")
+                return false;
+            if (firstPart && SjisEqualsIgnoreCase(part, ".retrom"))
+                return false;
+            firstPart = false;
+            if (end == std::string::npos)
+                break;
+            start = end + 1;
+        }
+        size_t sep = LastSeparator(norm);
+        if (sep != std::string::npos)
+        {
+            FolderMade(norm.substr(0, sep));
+            WriteSave(norm.substr(sep + 1), data);
+        }
+        else
+        {
+            WriteSave(norm, data);
+        }
         return true;
     }
     WriteSave(p->Name, data);
