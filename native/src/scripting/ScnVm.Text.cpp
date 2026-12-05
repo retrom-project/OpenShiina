@@ -1521,7 +1521,8 @@ bool ScnVm::DrawChar(int rec, int surface, bool invalidate)
             pitch = G(rec, RWidePitch);
         end = uint32_t(x + pitch + G(rec, RSpacing) * length);
     }
-    if (uint32_t(G(rec, RRight)) <= end && FindIn(rec + OKinsoku2, ch))
+    int wrapRight = m_inTranslation[kindAt] ? TranslationRight(rec, font) : G(rec, RRight);
+    if (uint32_t(wrapRight) <= end && FindIn(rec + OKinsoku2, ch))
     {
         int oldX = G(rec, RX);
         S(rec, RX, G(rec, RLeft));

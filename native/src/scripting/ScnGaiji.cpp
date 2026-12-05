@@ -36,17 +36,87 @@ std::optional<Bytes> Encode(const std::u32string& element)
 // letters, with their own advances ("vai “Hiệp sĩ đoàn” chúng", not a full-width cell each)
 constexpr char32_t kLatinPunctuation[] = U"“”‘’…–—";
 
-/// A line of Latin text: it has an ASCII letter, or a character Shift-JIS lacks.
+/// East Asian full-width / CJK ideograph, kana, hangul, or fullwidth form: rendered as a single
+/// full-width cell (Kind::Wide), never paired 2-per-code with neighbors.
+bool IsWideCjk(char32_t c)
+{
+    return (c >= 0x2E80 && c <= 0x9FFF) || (c >= 0xAC00 && c <= 0xD7AF) || (c >= 0xF900 && c <= 0xFAFF)
+        || (c >= 0xFE10 && c <= 0xFE1F) || (c >= 0xFE30 && c <= 0xFE6F) || (c >= 0xFF01 && c <= 0xFF60)
+        || (c >= 0xFFE0 && c <= 0xFFE6) || (c >= 0x20000 && c <= 0x3FFFF);
+}
+
+bool IsAsciiChar(const std::u32string& e, char32_t ch) { return e.size() == 1 && e[0] == ch; }
+bool IsAsciiDigit(const std::u32string& e) { return e.size() == 1 && e[0] >= U'0' && e[0] <= U'9'; }
+bool IsAsciiLower(const std::u32string& e) { return e.size() == 1 && e[0] >= U'a' && e[0] <= U'z'; }
+bool IsAsciiAlpha(const std::u32string& e)
+{
+    return e.size() == 1 && ((e[0] >= U'A' && e[0] <= U'Z') || (e[0] >= U'a' && e[0] <= U'z'));
+}
+bool IsAsciiWord(const std::u32string& e) { return IsAsciiAlpha(e) || IsAsciiDigit(e) || IsAsciiChar(e, U'_'); }
+
+bool ScanDigits(const std::vector<std::u32string>& elements, size_t& pos)
+{
+    size_t start = pos;
+    while (pos < elements.size() && IsAsciiDigit(elements[pos]))
+        ++pos;
+    return pos > start;
+}
+
+bool ScanCommaDigits(const std::vector<std::u32string>& elements, size_t& pos, int minCount, int maxCount)
+{
+    size_t cur = pos;
+    for (int k = 0; k < maxCount; ++k)
+    {
+        if (k > 0)
+        {
+            if (cur >= elements.size() || !IsAsciiChar(elements[cur], U','))
+                return k >= minCount ? (pos = cur, true) : false;
+            ++cur;
+        }
+        if (!ScanDigits(elements, cur))
+            return k >= minCount ? (pos = (k > 0 ? cur - 1 : cur), true) : false;
+    }
+    pos = cur;
+    return true;
+}
+
+void EmitRawAscii(const std::vector<std::u32string>& elements, size_t from, size_t to, Bytes& output)
+{
+    for (size_t k = from; k < to; ++k)
+        output.push_back(uint8_t(elements[k][0]));
+}
+
+ScnGaiji::Kind ClassifyText(const std::string& text)
+{
+    if (text.empty())
+        return ScnGaiji::Kind::End;
+    if (text == " ")
+        return ScnGaiji::Kind::Space;
+    std::u32string cps = Text::Utf8ToCodePoints(text);
+    if (cps.size() == 1 && IsWideCjk(cps[0]))
+        return ScnGaiji::Kind::Wide;
+    return ScnGaiji::Kind::Letters;
+}
+
+/// A line of Latin text: it has an ASCII letter or a non-CJK character Shift-JIS lacks, and is not
+/// a CJK line (so CJK lines keep full-width quotes/ellipses as Shift-JIS instead of Latin glyphs).
 template <class Elements> bool IsLatin(const Elements& elements)
 {
+    bool hasLatin = false;
+    bool hasCjk = false;
     for (const std::u32string& e : elements)
     {
+        if (e.size() == 1 && IsWideCjk(e[0]))
+        {
+            hasCjk = true;
+            continue;
+        }
         if (e.size() == 1 && ((e[0] >= U'A' && e[0] <= U'Z') || (e[0] >= U'a' && e[0] <= U'z')))
-            return true;
-        if (!(e.size() == 1 && e[0] < 0x80) && !Encode(e))
-            return true;
+            hasLatin = true;
+        else if (!(e.size() == 1 && e[0] < 0x80) && !Encode(e))
+            hasLatin = true;
     }
-    return false;
+    return hasLatin && !hasCjk;
 }
 
 /// char.IsWhiteSpace
@@ -76,10 +146,8 @@ ScnGaiji::ScnGaiji()
 
 ScnGaiji::Kind ScnGaiji::KindOf(int code) const
 {
-    auto found = m_texts.find(code);
-    if (found == m_texts.end())
-        return Kind::None;
-    return found->second.empty() ? Kind::End : found->second == " " ? Kind::Space : Kind::Letters;
+    auto found = m_kinds.find(code);
+    return found == m_kinds.end() ? Kind::None : found->second;
 }
 
 int ScnGaiji::CodeFor(const std::string& text)
@@ -93,6 +161,7 @@ int ScnGaiji::CodeFor(const std::string& text)
     int code = kLeads[n / 188] << 8 | (trail < 63 ? 0x40 + trail : 0x80 + trail - 63);
     m_codes[text] = code;
     m_texts[code] = text;
+    m_kinds[code] = ClassifyText(text);
     return code;
 }
 
@@ -133,17 +202,23 @@ Bytes ScnGaiji::Text(const std::string& text)
 
 void ScnGaiji::Speaker(const std::u32string& line, Bytes& output)
 {
-    // A speaker line ("【name】" or "【shown/internal】"): the shown name as a message's letters, the
-    // "/" and what follows as a command's (ASCII as it is), for the scripts to split there and find
-    // the voice or name plate by the internal name
+    // A speaker line ("【name】", "【shown/internal】", or "【name】,1"): the shown name as a
+    // message's letters, and "/" or anything after "】" as a command's (ASCII as it is), for the
+    // scripts to split there and parse voice, name plates, or trailing flags.
     size_t slash = line.find(U'/');
-    if (slash == std::u32string::npos)
+    size_t close = line.find(U'】');
+    size_t split = std::u32string::npos;
+    if (slash != std::u32string::npos && (close == std::u32string::npos || slash < close))
+        split = slash;
+    else if (close != std::u32string::npos && close + 1 < line.size())
+        split = close + 1;
+    if (split == std::u32string::npos)
     {
         Message(line, output, false);
         return;
     }
-    Message(line.substr(0, slash), output, false);
-    Plain(line.substr(slash), output);
+    Message(line.substr(0, split), output, false);
+    Plain(line.substr(split), output);
 }
 
 void ScnGaiji::Plain(const std::u32string& line, Bytes& output)
@@ -160,21 +235,238 @@ void ScnGaiji::Plain(const std::u32string& line, Bytes& output)
     }
 }
 
+bool ScnGaiji::TryEmitControlCode(const std::vector<std::u32string>& elements, size_t& index, Bytes& ctrl, bool& isLineBreak)
+{
+    isLineBreak = false;
+    if (index + 1 >= elements.size() || !IsAsciiChar(elements[index], U'_') || elements[index + 1].size() != 1 || elements[index + 1][0] >= 0x80)
+        return false;
+
+    const char32_t cmd = elements[index + 1][0];
+    size_t pos = index + 2;
+
+    // _r / _r! : explicit line break (guard against English snake_case like "foo_red")
+    if (cmd == U'r')
+    {
+        if (index > 0 && IsAsciiWord(elements[index - 1]) && pos < elements.size() && IsAsciiLower(elements[pos]))
+            return false;
+        if (pos < elements.size() && IsAsciiChar(elements[pos], U'!'))
+            ++pos;
+        EmitRawAscii(elements, index, pos, ctrl);
+        index = pos;
+        isLineBreak = true;
+        return true;
+    }
+
+    // _t!<slot>[,<num>]*[,<payload>/] | _t/<num> | _t<num>
+    if (cmd == U't')
+    {
+        if (pos < elements.size() && IsAsciiChar(elements[pos], U'!'))
+        {
+            size_t p = pos + 1;
+            if (!ScanDigits(elements, p))
+                return false;
+            // Find any '/' later on the same line (used by text slots such as _t!250,a,b,ruby/).
+            size_t nextSlash = std::u32string::npos;
+            for (size_t k = p; k < elements.size(); ++k)
+            {
+                if (IsAsciiChar(elements[k], U'/'))
+                {
+                    nextSlash = k;
+                    break;
+                }
+            }
+            // Consume numeric arguments (,<digits>) without stealing a digit-prefixed ruby payload
+            // like ",12月/" before a terminating '/'.
+            while (p + 1 < elements.size() && IsAsciiChar(elements[p], U',') && IsAsciiDigit(elements[p + 1]))
+            {
+                size_t p2 = p + 1;
+                ScanDigits(elements, p2);
+                if (nextSlash != std::u32string::npos && p2 < nextSlash && !IsAsciiChar(elements[p2], U','))
+                    break;
+                p = p2;
+            }
+            if (p < elements.size() && IsAsciiChar(elements[p], U'/'))
+            {
+                ++p;
+                EmitRawAscii(elements, index, p, ctrl);
+                index = p;
+                return true;
+            }
+            if (p < elements.size() && IsAsciiChar(elements[p], U',') && nextSlash != std::u32string::npos && p < nextSlash)
+            {
+                EmitRawAscii(elements, index, p + 1, ctrl);
+                for (size_t k = p + 1; k < nextSlash; ++k)
+                {
+                    const std::u32string& e = elements[k];
+                    if (e.size() == 1 && e[0] < 0x80)
+                        ctrl.push_back(uint8_t(e[0]));
+                    else if (auto bytes = Encode(e))
+                        ctrl.insert(ctrl.end(), bytes->begin(), bytes->end());
+                    else
+                        AddCode(Text::CodePointsToUtf8(e), ctrl);
+                }
+                ctrl.push_back('/');
+                index = nextSlash + 1;
+                return true;
+            }
+            EmitRawAscii(elements, index, p, ctrl);
+            index = p;
+            return true;
+        }
+        if (pos < elements.size() && IsAsciiChar(elements[pos], U'/'))
+        {
+            size_t p = pos + 1;
+            if (!ScanDigits(elements, p))
+                return false;
+            EmitRawAscii(elements, index, p, ctrl);
+            index = p;
+            return true;
+        }
+        if (ScanDigits(elements, pos))
+        {
+            EmitRawAscii(elements, index, pos, ctrl);
+            index = pos;
+            return true;
+        }
+        return false;
+    }
+
+    // Parameterized ShiinaRio text control codes (ScnVm.Text.cpp ControlCode)
+    size_t endPos = pos;
+    bool matched = false;
+    switch (cmd)
+    {
+    case U'w':
+    case U'W':
+    case U's':
+    case U'H':
+    case U'h':
+    case U'f':
+    case U'I':
+    case U'o':
+    case U'a':
+    case U'e':
+    case U'l':
+    case U'n':
+    case U'R':
+    case U'Y':
+    case U'L':
+    case U'B':
+        matched = ScanDigits(elements, endPos);
+        break;
+    case U'q':
+        if (pos < elements.size() && (IsAsciiChar(elements[pos], U'+') || IsAsciiChar(elements[pos], U'-')))
+        {
+            endPos = pos + 1;
+            matched = true;
+        }
+        else
+            matched = ScanDigits(elements, endPos);
+        break;
+    case U'x':
+    case U'y':
+        if (endPos < elements.size() && (IsAsciiChar(elements[endPos], U'+') || IsAsciiChar(elements[endPos], U'-')))
+            ++endPos;
+        matched = ScanDigits(elements, endPos);
+        break;
+    case U'X':
+        if (pos < elements.size() && IsAsciiChar(elements[pos], U'Z'))
+        {
+            endPos = pos + 1;
+            matched = ScanDigits(elements, endPos);
+        }
+        else
+            matched = ScanCommaDigits(elements, endPos, 1, 2);
+        break;
+    case U'd':
+    case U'g':
+    case U'p':
+        matched = ScanCommaDigits(elements, endPos, 1, 2);
+        break;
+    case U'c':
+    case U'b':
+        if (pos < elements.size() && IsAsciiChar(elements[pos], U'a'))
+        {
+            endPos = pos + 1;
+            matched = ScanDigits(elements, endPos);
+        }
+        else
+            matched = ScanCommaDigits(elements, endPos, 3, 4);
+        break;
+    case U'S':
+        if (pos < elements.size() && IsAsciiChar(elements[pos], U'a'))
+        {
+            endPos = pos + 1;
+            matched = ScanDigits(elements, endPos);
+        }
+        else
+            matched = ScanCommaDigits(elements, endPos, 5, 6);
+        break;
+    case U'E':
+        matched = ScanCommaDigits(elements, endPos, 5, 5);
+        break;
+    case U'u':
+        matched = ScanCommaDigits(elements, endPos, 3, 3);
+        break;
+    case U'i':
+        if (pos + 1 < elements.size() && IsAsciiChar(elements[pos], U'/') && IsAsciiChar(elements[pos + 1], U'/'))
+        {
+            endPos = pos + 2;
+            matched = true;
+        }
+        else
+            matched = ScanDigits(elements, endPos);
+        break;
+    default:
+        break;
+    }
+    if (!matched)
+        return false;
+    EmitRawAscii(elements, index, endPos, ctrl);
+    index = endPos;
+    return true;
+}
+
 void ScnGaiji::Message(const std::u32string& line, Bytes& output, bool end)
 {
-    // A message line (or a speaker's): what Shift-JIS has as it is (but ASCII), the rest as gaiji: a
-    // space a code, the letters of a word two a code; End after a message
+    // A message line (or a speaker's): ShiinaRio inline "_" control codes stay raw ASCII; what
+    // Shift-JIS has stays Shift-JIS (except ASCII and Latin punctuation on Latin lines); single
+    // full-width CJK characters become unpaired Kind::Wide gaiji; proportional Latin/ASCII letters
+    // pair two a code (Kind::Letters); End after a message.
     std::string pending;
     bool hasPending = false;
+    bool emittedProportional = false;
     auto flush = [&] {
         if (hasPending)
+        {
             AddCode(pending, output);
+            emittedProportional = true;
+        }
         hasPending = false;
     };
     auto elements = Text::TextElements(line);
     bool latin = IsLatin(elements);
-    for (const std::u32string& e : elements)
+    for (size_t i = 0; i < elements.size();)
     {
+        if (IsAsciiChar(elements[i], U'_'))
+        {
+            Bytes ctrl;
+            bool isLineBreak = false;
+            size_t nextIndex = i;
+            if (TryEmitControlCode(elements, nextIndex, ctrl, isLineBreak))
+            {
+                flush();
+                if (isLineBreak && emittedProportional)
+                {
+                    AddCode("", output);
+                    emittedProportional = false;
+                }
+                output.insert(output.end(), ctrl.begin(), ctrl.end());
+                i = nextIndex;
+                continue;
+            }
+        }
+        const std::u32string& e = elements[i++];
         bool ascii = e.size() == 1 && e[0] < 0x80;
         bool letter = latin && e.size() == 1 && std::u32string_view(kLatinPunctuation).find(e[0]) != std::u32string_view::npos;
         if (!ascii && !letter)
@@ -188,12 +480,22 @@ void ScnGaiji::Message(const std::u32string& line, Bytes& output, bool end)
         {
             flush();
             AddCode(" ", output);
+            emittedProportional = true;
+            continue;
+        }
+        // Full-width East Asian / CJK characters (and non-ASCII symbols on CJK lines) are emitted
+        // one character per gaiji code and never paired with neighboring characters.
+        if (!ascii && (!latin || (e.size() == 1 && IsWideCjk(e[0]))))
+        {
+            flush();
+            AddCode(Text::CodePointsToUtf8(e), output);
             continue;
         }
         std::string element = Text::CodePointsToUtf8(e);
         if (hasPending && PairsLeft(pending + element))
         {
             AddCode(pending + element, output);
+            emittedProportional = true;
             hasPending = false;
         }
         else

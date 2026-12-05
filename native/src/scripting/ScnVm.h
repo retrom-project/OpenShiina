@@ -1158,17 +1158,24 @@ private:
     int Translated(int text);
     void ReadStrings(const openshiina::Bytes& file);
     void AddString(const std::string& original, const std::string& translation, bool overwrite = true);
-    // The kind of the character a record drew last; a translation's letter or space opens a
-    // translated message, its End closes it (what Shift-JIS has in between, a "“" or "…", stays in it)
+    // The kind of the character a record drew last; a proportional translation's letter or space
+    // opens a translated message, its End (or a full-width CJK Wide gaiji) closes it (what
+    // Shift-JIS has in between, a "“" or "…", stays in it)
     void NoteKind(size_t index, ScnGaiji::Kind kind)
     {
         m_lastKind[index] = kind;
         if (kind == ScnGaiji::Kind::Letters || kind == ScnGaiji::Kind::Space)
             m_inTranslation[index] = true;
-        else if (kind == ScnGaiji::Kind::End)
+        else if (kind == ScnGaiji::Kind::End || kind == ScnGaiji::Kind::Wide)
             m_inTranslation[index] = false;
     }
-    bool IsGaiji(const openshiina::Bytes& ch, int length) const { return KindOf(ch, length) != ScnGaiji::Kind::None; }
+    /// Proportional translation gaiji (uses own glyph advance instead of fixed full-width pitch);
+    /// full-width CJK Wide gaiji stays on the native full-width pitch grid like CP932 Kanji.
+    bool IsGaiji(const openshiina::Bytes& ch, int length) const
+    {
+        ScnGaiji::Kind kind = KindOf(ch, length);
+        return kind != ScnGaiji::Kind::None && kind != ScnGaiji::Kind::Wide;
+    }
     ScnGaiji::Kind KindOf(const openshiina::Bytes& ch, int length) const
     {
         return length == 2 && ch.size() >= 2 ? m_gaiji.KindOf(ch[0] << 8 | ch[1]) : ScnGaiji::Kind::None;

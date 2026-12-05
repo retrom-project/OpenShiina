@@ -16,6 +16,7 @@
 #include "game/GameData.h"
 #include "io/Binary.h"
 #include "platform/Files.h"
+#include "scripting/ScnGaiji.h"
 #include "text/Text.h"
 
 namespace fs = std::filesystem;
@@ -366,6 +367,122 @@ int main()
             threw = true;
         }
         Require(threw, "invalid overlay root must throw InvalidDataError");
+    }
+
+    // ---- Test 6: ScnGaiji preserves ShiinaRio inline control codes, speaker flags, and unpaired CJK Wide glyphs ----
+    {
+        using scripting::ScnGaiji;
+        auto makeUtf8 = [](const std::string& body) {
+            Bytes b{0xEF, 0xBB, 0xBF};
+            b.insert(b.end(), body.begin(), body.end());
+            return b;
+        };
+        auto findAscii = [](const Bytes& haystack, const std::string& needle) -> size_t {
+            if (needle.empty() || haystack.size() < needle.size())
+                return std::string::npos;
+            for (size_t i = 0; i + needle.size() <= haystack.size(); ++i)
+            {
+                if (std::memcmp(haystack.data() + i, needle.data(), needle.size()) == 0)
+                    return i;
+            }
+            return std::string::npos;
+        };
+
+        ScnGaiji g;
+        // 6a. CJK message with _r, _t!250 ruby (including non-CP932 ruby & base Hanzi), and non-CP932 consecutive Hanzi
+        const std::string cjkScenario =
+            "【結衣】,1\r\n"
+            "【shown/internal】,0\r\n"
+            "一邊你說灑著血揮著汗一邊_r來到此處\r\n"
+            "發出著彷如_r_t!250,3,2,你說石/你說似的光輝\r\n"
+            "空ruby_t!250,7,7,/辦公室\r\n"
+            "約904,000（0.12秒)_r下一行\r\n"
+            "顏色_c255,128,64文字_w50結尾\r\n"
+            "Hello_rWorld\r\n"
+            "snake_red stays literal\r\n";
+
+        Bytes out = g.Scenario(makeUtf8(cjkScenario));
+        Require(g.Missing() == 0, "ScnGaiji test scenario must have 0 missing codes");
+
+        // Split output by \r\n into lines
+        std::vector<Bytes> lines;
+        size_t pos = 0;
+        while (pos < out.size())
+        {
+            size_t eol = findAscii(Bytes(out.begin() + ptrdiff_t(pos), out.end()), "\r\n");
+            if (eol == std::string::npos)
+            {
+                lines.emplace_back(out.begin() + ptrdiff_t(pos), out.end());
+                break;
+            }
+            lines.emplace_back(out.begin() + ptrdiff_t(pos), out.begin() + ptrdiff_t(pos + eol));
+            pos += eol + 2;
+        }
+        Require(lines.size() == 9, "expected 9 encoded lines");
+
+        // Line 0: 【結衣】,1 -> trailing ",1" preserved as raw ASCII
+        Require(lines[0].size() >= 2 && lines[0][lines[0].size() - 2] == ',' && lines[0][lines[0].size() - 1] == '1',
+                "speaker trailing ',1' must remain raw ASCII");
+        // Line 1: 【shown/internal】,0 -> "/internal】,0" preserved as raw ASCII
+        Require(findAscii(lines[1], "/internal") != std::string::npos && lines[1].back() == '0',
+                "speaker '/internal】,0' must remain raw ASCII");
+
+        // Line 2: pure CJK with _r -> raw "_r" preserved, NO extra End before _r, and consecutive non-CP932 Hanzi
+        // ('你' U+4F60, '說' U+8AAA) MUST NOT be paired into a single gaiji code!
+        size_t rPos = findAscii(lines[2], "_r");
+        Require(rPos != std::string::npos, "CJK message must preserve raw ASCII '_r'");
+        const uint8_t endHi = uint8_t(g.End() >> 8), endLo = uint8_t(g.End() & 0xFF);
+        Require(!(rPos >= 2 && lines[2][rPos - 2] == endHi && lines[2][rPos - 1] == endLo),
+                "pure CJK line must not emit proportional End before '_r'");
+        bool foundNi = false, foundShuo = false;
+        for (const auto& [code, text] : g.Texts())
+        {
+            if (text == "你")
+            {
+                foundNi = true;
+                Require(g.KindOf(code) == ScnGaiji::Kind::Wide, "non-CP932 CJK Hanzi must be Kind::Wide");
+            }
+            if (text == "說")
+            {
+                foundShuo = true;
+                Require(g.KindOf(code) == ScnGaiji::Kind::Wide, "non-CP932 CJK Hanzi must be Kind::Wide");
+            }
+            Require(text != "你說", "consecutive non-CP932 CJK Hanzi must never be paired");
+        }
+        Require(foundNi && foundShuo, "expected unpaired single-char gaiji entries for 你 and 說");
+
+        // Line 3: _r_t!250,3,2,你說石/你說 -> raw "_r_t!250,3,2," and raw "/" preserved; ruby "你說石" is 6 bytes (3 chars)
+        size_t rtPos = findAscii(lines[3], "_r_t!250,3,2,");
+        Require(rtPos != std::string::npos, "chained '_r_t!250,3,2,' must remain raw ASCII");
+        size_t slashPos = std::string::npos;
+        for (size_t k = rtPos + 13; k < lines[3].size(); ++k)
+            if (lines[3][k] == '/')
+            {
+                slashPos = k;
+                break;
+            }
+        Require(slashPos != std::string::npos && slashPos - (rtPos + 13) == 6,
+                "ruby payload '你說石' before raw '/' must be exactly 3 two-byte chars (6 bytes)");
+
+        // Line 4: empty ruby _t!250,7,7,/ preserved verbatim
+        Require(findAscii(lines[4], "_t!250,7,7,/") != std::string::npos, "empty ruby '_t!250,7,7,/' must remain raw ASCII");
+
+        // Line 5: mixed ASCII+CJK with _r -> End emitted immediately before raw '_r' so ScnVm resets m_inTranslation
+        size_t r5 = findAscii(lines[5], "_r");
+        Require(r5 != std::string::npos && r5 >= 2 && lines[5][r5 - 2] == endHi && lines[5][r5 - 1] == endLo,
+                "mixed ASCII+CJK line must emit End immediately before raw '_r'");
+
+        // Line 6: parameterized _c255,128,64 and _w50 preserved as raw ASCII
+        Require(findAscii(lines[6], "_c255,128,64") != std::string::npos && findAscii(lines[6], "_w50") != std::string::npos,
+                "parameterized _c and _w control codes must remain raw ASCII");
+
+        // Line 7: English Hello_rWorld -> End immediately before raw '_r', proportional Latin pairs preserved
+        size_t r7 = findAscii(lines[7], "_r");
+        Require(r7 != std::string::npos && r7 >= 2 && lines[7][r7 - 2] == endHi && lines[7][r7 - 1] == endLo,
+                "English line with explicit '_r' must emit End before '_r'");
+
+        // Line 8: English snake_red must NOT falsely trigger '_r' control code
+        Require(findAscii(lines[8], "_r") == std::string::npos, "English 'snake_red' must not be parsed as '_r' control code");
     }
 
     std::cout << "overlaycheck: ALL PASS\n";

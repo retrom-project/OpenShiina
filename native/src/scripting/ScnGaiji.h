@@ -24,6 +24,7 @@
 #include <map>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "io/Binary.h"
 
@@ -46,13 +47,15 @@ public:
     /// The code that ends a translated message line (it stands for nothing).
     int End() const { return m_end; }
 
-    /// What a code stands for in a text: not a translation's, a letter (or pair), a space, or End.
+    /// What a code stands for in a text: not a translation's, a proportional letter (or pair), a
+    /// space, End, or a single full-width East Asian / CJK character.
     enum class Kind
     {
         None,
         Letters,
         Space,
-        End
+        End,
+        Wide
     };
 
     /// The kind of the two-byte character code.
@@ -77,6 +80,7 @@ private:
 
     std::unordered_map<std::string, int> m_codes;
     std::map<int, std::string> m_texts;
+    std::unordered_map<int, Kind> m_kinds;
     int m_missing = 0;
     int m_end = 0;
 
@@ -84,6 +88,7 @@ private:
     void Speaker(const std::u32string& line, Bytes& output);
     void Plain(const std::u32string& line, Bytes& output);
     void Message(const std::u32string& line, Bytes& output, bool end);
+    bool TryEmitControlCode(const std::vector<std::u32string>& elements, size_t& index, Bytes& ctrl, bool& isLineBreak);
     void AddCode(const std::string& text, Bytes& output);
 };
 
