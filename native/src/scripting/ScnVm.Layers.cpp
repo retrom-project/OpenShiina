@@ -8,6 +8,9 @@
 #include "scripting/VectorRows.h"
 
 #include <algorithm>
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
 #include <cstring>
 
 namespace openshiina::scripting {
@@ -119,6 +122,7 @@ void ScnVm::DrawSprite32(int entry, int pixels, int targetWidth, int targetHeigh
     }
     if (rows <= 0 || visible <= 0)
         return;
+    EnsureRows(dst, pitch, rows, visible * 4);
     // A frame of another picture: its rows go into rows of their own, shared out between the cores
     // when there are enough of them (a picture drawn over itself keeps to this thread)
     if (picture != targetPicture && ParallelRows::Parts(rows, int64_t(rows) * visible) > 1)
@@ -200,7 +204,18 @@ void ScnVm::DrawRun32(int method, int n, const uint8_t* source, uint8_t* target)
     case 2:
     {
         // 3-byte colours, opaque
-        for (size_t i = 0, s = 0; i < length; i += 4, s += 3)
+        size_t i = 0, s = 0;
+#if defined(__wasm_simd128__)
+        const v128_t kFF = wasm_i8x16_const_splat(int8_t(0xFF));
+        // Stop while >= 6 pixels (18 source bytes >= 16-byte load) remain so source+s+16 is always in bounds.
+        for (; i + 24 <= length; i += 16, s += 12)
+        {
+            v128_t v = wasm_v128_load(source + s);
+            v128_t abgr = wasm_i8x16_shuffle(v, kFF, 16, 0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11);
+            wasm_v128_store(target + i, abgr);
+        }
+#endif
+        for (; i < length; i += 4, s += 3)
         {
             target[i] = 0xFF;
             target[i + 1] = source[s];
@@ -213,7 +228,13 @@ void ScnVm::DrawRun32(int method, int n, const uint8_t* source, uint8_t* target)
     {
         // One opaque colour
         uint32_t color = Dword(source) << 8 | 0xFF;
-        for (size_t i = 0; i < length; i += 4)
+        size_t i = 0;
+#if defined(__wasm_simd128__)
+        v128_t fill = wasm_i32x4_splat(int32_t(color));
+        for (; i + 16 <= length; i += 16)
+            wasm_v128_store(target + i, fill);
+#endif
+        for (; i < length; i += 4)
             PutDword(target + i, color);
         break;
     }

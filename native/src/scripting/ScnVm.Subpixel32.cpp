@@ -191,6 +191,14 @@ bool ScnVm::Subpixel32(int dst, int dstPitch, int dtx, int dty, int w, int h, in
 {
     if (dtx < 0 || dty < 0 || stx < 0 || sty < 0 || w < 0 || h < 0)
         return true;
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    if (m_subpixelMemo.Has && m_memory->IsWatchValid(2) && m_memory->IsWatchValid(3)
+        && m_subpixelMemo.Dst == dst && m_subpixelMemo.DstPitch == dstPitch && m_subpixelMemo.Dtx == dtx && m_subpixelMemo.Dty == dty
+        && m_subpixelMemo.W == w && m_subpixelMemo.H == h && m_subpixelMemo.Src == src && m_subpixelMemo.SrcPitch == srcPitch
+        && m_subpixelMemo.Stx == stx && m_subpixelMemo.Sty == sty && m_subpixelMemo.V250 == v250
+        && m_subpixelMemo.AverageEdge == averageEdge && m_subpixelMemo.BottomTwo == bottomTwo)
+        return true;
+#endif
     uint32_t ax = uint32_t(-dtx) & 15, bx = uint32_t(-stx) & 15, ay = uint32_t(-dty) & 15, by = uint32_t(-sty) & 15;
     uint32_t d0 = (bx - ax) & 15, d4 = (ax - bx) & 15, d8 = (by - ay) & 15, dc = (ay - by) & 15;
     uint32_t middle = uint32_t(w - int(ax)) >> 4, tailX = uint32_t(w - int(ax)) & 15, srcTailX = uint32_t(w - int(bx)) & 15;
@@ -269,6 +277,8 @@ bool ScnVm::Subpixel32(int dst, int dstPitch, int dtx, int dty, int w, int h, in
         else if (!GpuCheck)
             return true;
     }
+    if (!rows.empty())
+        EnsureRows(rows.front().Target, dstPitch, int(rows.size()), outBytes);
     ParallelRows::For(int(rows.size()), int64_t(rows.size()) * outPixels, [&](int from, int to) {
         // Source rows are read in place (copied when they share bytes with the destination row,
         // which is written as the row is made, or are not one piece of memory) and the destination
@@ -283,6 +293,23 @@ bool ScnVm::Subpixel32(int dst, int dstPitch, int dtx, int dty, int w, int h, in
         }
     });
     GpuDone("subpixel32");
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    if (!rows.empty() && srcPitch > 0 && dstPitch > 0)
+    {
+        uint64_t sStart = uint32_t(rows.front().Source);
+        uint64_t sLast = uint32_t(rows.back().Source) + (TwoRows(rows.back().Kind) ? uint64_t(srcPitch) : 0u);
+        uint64_t sEnd = sLast + uint64_t(inBytes);
+        uint64_t dStart = uint32_t(rows.front().Target);
+        uint64_t dEnd = uint32_t(rows.back().Target) + uint64_t(outBytes);
+        if (sEnd > sStart && sEnd <= uint64_t(ScnAddressSpace::Size) && dEnd > dStart && dEnd <= uint64_t(ScnAddressSpace::Size)
+            && (sEnd <= dStart || dEnd <= sStart))
+        {
+            m_memory->SetWatch(2, sStart, sEnd);
+            m_memory->SetWatch(3, dStart, dEnd);
+            m_subpixelMemo = {true, dst, dstPitch, dtx, dty, w, h, src, srcPitch, stx, sty, v250, averageEdge, bottomTwo};
+        }
+    }
+#endif
     return true;
 }
 

@@ -36,7 +36,7 @@ std::string Slashes(std::string path)
     for (size_t at = 0; at < path.size(); at++)
     {
         uint8_t b = uint8_t(path[at]);
-        if ((b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC))
+        if (Text::IsLeadByte(b))
             at++;
         else if (path[at] == '/')
             path[at] = '\\';

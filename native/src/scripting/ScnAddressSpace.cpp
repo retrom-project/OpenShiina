@@ -7,7 +7,11 @@
 #include <cstring>
 #include <new>
 #include <string>
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
 
+#ifndef OPENSHIINA_PORTABLE_MEMORY
 #ifdef __SWITCH__
 #include <switch.h>
 #elif !defined(_WIN32)
@@ -20,8 +24,384 @@
 #endif
 #include <windows.h>
 #endif
+#endif
 
 namespace openshiina::scripting {
+
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+
+// Sparse 64 KiB page-directory backing for 32-bit Wasm / portable hosts without a 4 GiB mmap window.
+// Uncommitted pages read as zero without allocating, zero-fills discard whole pages without allocating,
+// multi-page Block() spans merge cleanly with deferred retirement so active read pointers stay valid
+// within an instruction, and Discard() frees whole spans immediately.
+
+void ScnAddressSpace::Prepare() {}
+
+ScnAddressSpace::ScnAddressSpace() : m_pages(std::make_unique<PageEntry[]>(kParts)) {}
+
+ScnAddressSpace::~ScnAddressSpace()
+{
+    for (int p = 0; p < kParts; p++)
+    {
+        if (m_pages[p].Owner)
+        {
+            std::free(m_pages[p].Owner);
+            m_pages[p].Owner = nullptr;
+        }
+    }
+    for (uint8_t* ptr : m_retiredSpans)
+        std::free(ptr);
+    m_retiredSpans.clear();
+}
+
+const uint8_t* ScnAddressSpace::ReadAtSlow(uint32_t address) const
+{
+    static constexpr uint8_t kZero16[16] = {};
+    int first = int(address >> kPartBits);
+    uint64_t endAddr = uint64_t(address) + 16;
+    int last = int((std::min<uint64_t>(endAddr, uint64_t(Size)) - 1) >> kPartBits);
+    if (!m_pages[first].Ptr && (last == first || !m_pages[last].Ptr))
+        return kZero16;
+    thread_local uint8_t scratch[16];
+    for (uint32_t i = 0; i < 16; i++)
+    {
+        uint64_t a = uint64_t(address) + i;
+        if (a >= uint64_t(Size))
+        {
+            scratch[i] = 0;
+            continue;
+        }
+        const auto& page = m_pages[a >> kPartBits];
+        scratch[i] = page.Ptr ? page.Ptr[a & uint64_t(kPartSize - 1)] : 0;
+    }
+    return scratch;
+}
+
+void ScnAddressSpace::ReclaimRetiredSlow()
+{
+    std::lock_guard lock(m_commitLock);
+    for (uint8_t* ptr : m_retiredSpans)
+        std::free(ptr);
+    m_retiredSpans.clear();
+    m_hasRetired.store(false, std::memory_order_relaxed);
+}
+
+void ScnAddressSpace::ReadBytes(uint32_t address, uint8_t* dst, int64_t length) const
+{
+    while (length > 0)
+    {
+        uint32_t off = address & uint32_t(kPartSize - 1);
+        int64_t n = std::min<int64_t>(length, kPartSize - off);
+        const auto& page = m_pages[address >> kPartBits];
+        if (page.Ptr)
+            std::memcpy(dst, page.Ptr + off, size_t(n));
+        else
+            std::memset(dst, 0, size_t(n));
+        dst += n;
+        length -= n;
+        address = uint32_t(address + uint32_t(n));
+    }
+}
+
+namespace {
+
+bool IsAllZero(const uint8_t* data, size_t n)
+{
+    size_t i = 0;
+#if defined(__wasm_simd128__)
+    for (; i + 64 <= n; i += 64)
+    {
+        v128_t a = wasm_v128_or(wasm_v128_load(data + i), wasm_v128_load(data + i + 16));
+        v128_t b = wasm_v128_or(wasm_v128_load(data + i + 32), wasm_v128_load(data + i + 48));
+        if (wasm_v128_any_true(wasm_v128_or(a, b)))
+            return false;
+    }
+    for (; i + 16 <= n; i += 16)
+        if (wasm_v128_any_true(wasm_v128_load(data + i)))
+            return false;
+#endif
+    for (; i + 8 <= n; i += 8)
+    {
+        uint64_t w;
+        std::memcpy(&w, data + i, 8);
+        if (w != 0)
+            return false;
+    }
+    for (; i < n; i++)
+        if (data[i] != 0)
+            return false;
+    return true;
+}
+
+} // namespace
+
+void ScnAddressSpace::RecomputeWatchBounds()
+{
+    uint64_t lo = UINT64_MAX, hi = 0;
+    for (int i = 0; i < kMaxWatches; i++)
+    {
+        if ((m_activeWatchMask & (1u << i)) != 0 && m_watches[i].Valid)
+        {
+            if (m_watches[i].Start < lo)
+                lo = m_watches[i].Start;
+            if (m_watches[i].End > hi)
+                hi = m_watches[i].End;
+        }
+    }
+    m_watchMinStart = lo;
+    m_watchMaxEnd = hi;
+}
+
+void ScnAddressSpace::NotifyWriteSlow(uint64_t start, uint64_t end)
+{
+    bool changed = false;
+    for (int i = 0; i < kMaxWatches; i++)
+    {
+        if ((m_activeWatchMask & (1u << i)) != 0 && start < m_watches[i].End && end > m_watches[i].Start)
+        {
+            m_watches[i].Valid = false;
+            m_activeWatchMask &= ~(1u << i);
+            changed = true;
+        }
+    }
+    if (changed)
+        RecomputeWatchBounds();
+}
+
+void ScnAddressSpace::WriteBytes(uint32_t address, const uint8_t* src, int64_t length)
+{
+    NotifyWriteWrapped(address, length);
+    while (length > 0)
+    {
+        uint32_t off = address & uint32_t(kPartSize - 1);
+        int64_t n = std::min<int64_t>(length, kPartSize - off);
+        int p = int(address >> kPartBits);
+        if (!m_pages[p].Ptr)
+        {
+            if (IsAllZero(src, size_t(n)))
+            {
+                src += n;
+                length -= n;
+                address = uint32_t(address + uint32_t(n));
+                continue;
+            }
+            EnsureSpan(uint32_t(p) << kPartBits, kPartSize);
+        }
+        std::memcpy(m_pages[p].Ptr + off, src, size_t(n));
+        src += n;
+        length -= n;
+        address = uint32_t(address + uint32_t(n));
+    }
+}
+
+void ScnAddressSpace::FillBytes(uint32_t address, int64_t length, uint8_t value)
+{
+    if (length <= 0)
+        return;
+    NotifyWriteWrapped(address, length);
+    if (value == 0)
+    {
+        // Zero already-committed pages in place without freeing/re-allocating reusable frame
+        // buffers via Discard(); uncommitted pages already read as zero and stay uncommitted.
+        // Whole-span release happens on ScnVm::Free() via ClearRange() -> Discard().
+        while (length > 0)
+        {
+            uint32_t off = address & uint32_t(kPartSize - 1);
+            int64_t n = std::min<int64_t>(length, kPartSize - off);
+            int p = int(address >> kPartBits);
+            if (m_pages[p].Ptr)
+                std::memset(m_pages[p].Ptr + off, 0, size_t(n));
+            length -= n;
+            address = uint32_t(address + uint32_t(n));
+        }
+        return;
+    }
+    while (length > 0)
+    {
+        uint32_t off = address & uint32_t(kPartSize - 1);
+        int64_t n = std::min<int64_t>(length, kPartSize - off);
+        int p = int(address >> kPartBits);
+        if (!m_pages[p].Ptr)
+            EnsureSpan(uint32_t(p) << kPartBits, kPartSize);
+        std::memset(m_pages[p].Ptr + off, value, size_t(n));
+        length -= n;
+        address = uint32_t(address + uint32_t(n));
+    }
+}
+
+uint8_t* ScnAddressSpace::EnsureSpan(uint32_t address, int64_t length)
+{
+    std::lock_guard lock(m_commitLock);
+    int64_t need = length > 0 ? length : 1;
+    int first = int(address >> kPartBits);
+    uint64_t endAddr = uint64_t(address) + uint64_t(need);
+    if (m_pages[first].Ptr && endAddr <= m_pages[first].End)
+        return m_pages[first].Ptr + (address & (kPartSize - 1));
+
+    uint64_t clampedEnd = std::min<uint64_t>(endAddr, uint64_t(Size));
+    int last = int((clampedEnd > 0 ? clampedEnd - 1 : 0) >> kPartBits);
+    if (last < first)
+        last = first;
+
+    int spanStart = first;
+    int spanEnd = last + 1;
+    int existingSpanPages = 0;
+    int existingMinStart = kParts;
+    int existingMaxEnd = 0;
+    // Expand to enclose any overlapping already-allocated spans so we preserve contiguous ownership.
+    for (;;)
+    {
+        int nextStart = spanStart;
+        int nextEnd = spanEnd;
+        for (int p = spanStart; p < spanEnd; p++)
+        {
+            if (m_pages[p].Ptr)
+            {
+                int op = m_pages[p].OwnerPage;
+                int oe = op + m_pages[op].SpanPages;
+                if (op < nextStart)
+                    nextStart = op;
+                if (oe > nextEnd)
+                    nextEnd = oe;
+                if (op < existingMinStart)
+                    existingMinStart = op;
+                if (oe > existingMaxEnd)
+                    existingMaxEnd = oe;
+                if (m_pages[op].SpanPages > existingSpanPages)
+                    existingSpanPages = m_pages[op].SpanPages;
+            }
+        }
+        if (nextStart == spanStart && nextEnd == spanEnd)
+            break;
+        spanStart = nextStart;
+        spanEnd = nextEnd;
+    }
+
+    // Geometric growth when extending an already-committed span into adjacent uncommitted pages:
+    // turns sequential row-by-row page boundary crossings from O(N^2) into O(N) amortized, while
+    // never swallowing unrelated committed spans ahead and leaving fresh spans exact-sized.
+    if (existingSpanPages > 0)
+    {
+        constexpr int kMaxGrowthStepPages = 256; // <= 16 MiB step
+        int growStep = std::min(existingSpanPages, kMaxGrowthStepPages);
+        if (spanEnd > existingMaxEnd)
+        {
+            int targetEnd = std::min(kParts, existingMaxEnd + std::max(spanEnd - existingMaxEnd, growStep));
+            int p = spanEnd;
+            while (p < targetEnd && !m_pages[p].Ptr)
+                p++;
+            spanEnd = p;
+        }
+        else if (spanStart < existingMinStart)
+        {
+            int targetStart = std::max(0, existingMinStart - std::max(existingMinStart - spanStart, growStep));
+            int p = spanStart;
+            while (p > targetStart && !m_pages[p - 1].Ptr)
+                p--;
+            spanStart = p;
+        }
+    }
+
+    int pages = spanEnd - spanStart;
+    bool hasGuard = spanEnd == kParts;
+    size_t allocBytes = size_t(pages) * size_t(kPartSize) + (hasGuard ? size_t(kGuard) : 0);
+    uint8_t* buf = static_cast<uint8_t*>(std::calloc(1, allocBytes));
+    if (!buf)
+    {
+        // Reclaim any retired spans and retry once before throwing std::bad_alloc.
+        for (uint8_t* ptr : m_retiredSpans)
+            std::free(ptr);
+        m_retiredSpans.clear();
+        m_hasRetired.store(false, std::memory_order_relaxed);
+        buf = static_cast<uint8_t*>(std::calloc(1, allocBytes));
+        if (!buf)
+            throw std::bad_alloc();
+    }
+
+    int newlyCommitted = 0;
+    for (int p = spanStart; p < spanEnd;)
+    {
+        if (m_pages[p].Ptr)
+        {
+            int op = m_pages[p].OwnerPage;
+            int sp = m_pages[op].SpanPages;
+            std::memcpy(buf + size_t(op - spanStart) * size_t(kPartSize), m_pages[op].Owner, size_t(sp) * size_t(kPartSize));
+            m_retiredSpans.push_back(m_pages[op].Owner);
+            m_hasRetired.store(true, std::memory_order_relaxed);
+            p = op + sp;
+        }
+        else
+        {
+            newlyCommitted++;
+            p++;
+        }
+    }
+
+    uint64_t spanEndAddr = hasGuard ? uint64_t(Size) + uint64_t(kGuard) : (uint64_t(spanEnd) << kPartBits);
+    for (int p = spanStart; p < spanEnd; p++)
+    {
+        m_pages[p].Ptr = buf + size_t(p - spanStart) * size_t(kPartSize);
+        m_pages[p].End = spanEndAddr;
+        m_pages[p].Owner = (p == spanStart) ? buf : nullptr;
+        m_pages[p].OwnerPage = spanStart;
+        m_pages[p].SpanPages = (p == spanStart) ? pages : 0;
+    }
+    m_committedParts += newlyCommitted;
+    return m_pages[first].Ptr + (address & (kPartSize - 1));
+}
+
+void ScnAddressSpace::Discard(uint32_t address, int64_t length)
+{
+    int64_t start = address, end = std::min(start + length, Size);
+    if (end <= start)
+        return;
+    NotifyWrite(uint64_t(start), uint64_t(end));
+    std::lock_guard lock(m_commitLock);
+    for (int64_t pos = start; pos < end;)
+    {
+        int p = int(pos >> kPartBits);
+        if (!m_pages[p].Ptr)
+        {
+            pos = int64_t(p + 1) << kPartBits;
+            continue;
+        }
+        int op = m_pages[p].OwnerPage;
+        int sp = m_pages[op].SpanPages;
+        int64_t spanStartAddr = int64_t(op) << kPartBits;
+        int64_t spanEndAddr = int64_t(op + sp) << kPartBits;
+        if (spanStartAddr >= start && spanEndAddr <= end)
+        {
+            if (BeforeRelease)
+                BeforeRelease(m_pages[op].Owner, spanEndAddr - spanStartAddr);
+            std::free(m_pages[op].Owner);
+            for (int k = op; k < op + sp; k++)
+                m_pages[k] = PageEntry{};
+            m_committedParts -= sp;
+            pos = spanEndAddr;
+        }
+        else
+        {
+            int64_t segEnd = std::min(end, spanEndAddr);
+            uint8_t* owner = m_pages[op].Owner;
+            std::memset(owner + (pos - spanStartAddr), 0, size_t(segEnd - pos));
+            // If the remaining prefix/suffix of this span is entirely zero (e.g. untouched geometric
+            // slack pages), release the whole span back to the allocator so uncommitted pages stay free.
+            if (IsAllZero(owner, size_t(pos - spanStartAddr))
+                && IsAllZero(owner + (segEnd - spanStartAddr), size_t(spanEndAddr - segEnd)))
+            {
+                if (BeforeRelease)
+                    BeforeRelease(owner, spanEndAddr - spanStartAddr);
+                std::free(owner);
+                for (int k = op; k < op + sp; k++)
+                    m_pages[k] = PageEntry{};
+                m_committedParts -= sp;
+            }
+            pos = segEnd;
+        }
+    }
+}
+
+#else
 
 #ifdef __SWITCH__
 
@@ -362,5 +742,7 @@ void ScnAddressSpace::Clear(int64_t start, int64_t length)
         start += n;
     }
 }
+
+#endif // !OPENSHIINA_PORTABLE_MEMORY
 
 } // namespace openshiina::scripting

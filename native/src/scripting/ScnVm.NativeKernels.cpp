@@ -64,6 +64,7 @@ void ScnVm::RegisterNativeKernels()
                            return;
                        uint32_t w = uint32_t(uint64_t(rb) * 0x101 / (ra + rb)), w2 = 0x101 - w;
                        int bytes = width * 4;
+                       vm.EnsureRows(dst, sd, height, bytes);
                        auto level = Simd::Best();
                        auto rows = [&](int from, int to) {
                            openshiina::Bytes spareA, spareB;
@@ -104,6 +105,7 @@ void ScnVm::RegisterNativeKernels()
                        uint32_t w00 = uint16_t((16 - fx) * (16 - fy)), w01 = uint16_t(fx * (16 - fy));
                        uint32_t w10 = uint16_t((16 - fx) * fy), w11 = uint16_t(fx * fy);
                        int bytes = width * 4;
+                       vm.EnsureRows(dst, sd, height, bytes);
                        auto level = Simd::Best();
                        auto rows = [&](int from, int to) {
                            openshiina::Bytes spareA, spareB;
@@ -348,6 +350,7 @@ void ScnVm::RuleAlpha(ScnContext& c, const ScnNativeArgs& a, bool invert)
     uint16_t bias = uint16_t(imin == 0 ? 0 : imin - 1);
     int16_t max = int16_t(imax), min = int16_t(imin);
     int bytes = width * 4;
+    EnsureRows(dst, sd, height, bytes);
     auto level = Simd::Best();
     auto rows = [&](int from, int to) {
         openshiina::Bytes spareS, spareM;
@@ -382,15 +385,17 @@ void ScnVm::EnlargeMovie(ScnContext& c, const ScnNativeArgs& a)
         RunX86(c, a);
         return;
     }
+    EnsureRows(dst, 3 * Pitch, PairRows, 3 * Pitch);
     // Rows of pairs on all cores
     ParallelRows::For(PairRows, int64_t(1920) * 1080, [&](int from, int to) {
+        openshiina::Bytes topSpare, botSpare;
         for (int y = from; y < to; y++)
         {
-            const uint8_t* top = Bytes(src + 2 * y * Pitch, Pairs * 6);
-            const uint8_t* bottom = Bytes(src + (2 * y + 1) * Pitch, Pairs * 6);
-            uint8_t* r0 = Bytes(dst + 3 * y * Pitch, Pitch);
-            uint8_t* r1 = Bytes(dst + (3 * y + 1) * Pitch, Pitch);
-            uint8_t* r2 = Bytes(dst + (3 * y + 2) * Pitch, Pitch);
+            const uint8_t* top = ReadView(src + 2 * y * Pitch, Pairs * 6, topSpare);
+            const uint8_t* bottom = ReadView(src + (2 * y + 1) * Pitch, Pairs * 6, botSpare);
+            uint8_t* r0 = Bytes(dst + 3 * y * Pitch, 3 * Pitch);
+            uint8_t* r1 = r0 + Pitch;
+            uint8_t* r2 = r0 + 2 * Pitch;
             for (int i = 0, o = 0; i < Pairs * 6; i += 6, o += 9)
                 for (int k = 0; k < 3; k++)
                 {

@@ -23,6 +23,8 @@
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
+#elif defined(__wasm_simd128__)
+#include <wasm_simd128.h>
 #endif
 
 namespace openshiina::scripting {
@@ -165,9 +167,10 @@ void ColourAlphaNeon(int n, uint8_t* out, uint8_t b, uint8_t g, uint8_t r, int a
 
 /// Pixels with an alpha each (method 4; the alpha through table for blend 0x40000000): 0xFF copies
 /// the colour, 0 leaves the picture, else d + ((s - d) a >> 8)
-void DrawAlphaPixels(int n, const uint8_t* src, int s, uint8_t* row, int d, const uint8_t* table)
+void DrawAlphaPixels(int n, const uint8_t* src, int s, uint8_t* row, int d, const uint8_t* table, int alphaScale = -1)
 {
 #if defined(__aarch64__)
+    (void)alphaScale;
     if (!table)
     {
         // The same sums with no branch, so the compiler does several pixels at once (NEON):
@@ -189,7 +192,7 @@ void DrawAlphaPixels(int n, const uint8_t* src, int s, uint8_t* row, int d, cons
     AlphaPixelsTableNeon(n, src + s, row + d, table);
 #else
     // (the row never shares bytes with the run: ReadRow copies it then)
-    VectorRows::AlphaPixels(Simd::Best(), n, src + s, row + d, table);
+    VectorRows::AlphaPixels(Simd::Best(), n, src + s, row + d, table, alphaScale);
 #endif
 }
 
@@ -260,6 +263,51 @@ std::string ScnVm::CheckSpriteLanes()
         ColourAlpha(n, scalar.data(), in[1], in[2], in[3], alpha);
         if (neon != scalar && differed++ < 3)
             report += std::format(" a colour of {} at {};", n, alpha);
+    }
+    return differed == 0 ? std::string() : std::format(" {} sprite runs differed:", differed) + report;
+#elif defined(__wasm_simd128__)
+    // Verify Wasm SIMD128 AlphaPixels (plain, arbitrary table, and StepTable alphaScale) + ColourAlpha
+    // against scalar reference on 20,000 random runs.
+    std::mt19937 random(54321);
+    std::vector<uint8_t> in(4 * 48), before(3 * 48), simd, scalar;
+    uint8_t table[256];
+    int differed = 0;
+    std::string report;
+    for (int round = 0; round < 20000; round++)
+    {
+        int mode = round % 4;
+        for (size_t k = 0; k < in.size(); k += 4)
+        {
+            in[k] = mode == 0 ? 0xFF : mode == 1 ? 0 : mode == 2 ? uint8_t(round & 0xFF) : uint8_t(random());
+            in[k + 1] = uint8_t(random());
+            in[k + 2] = uint8_t(random());
+            in[k + 3] = uint8_t(random());
+        }
+        for (auto& v : before)
+            v = uint8_t(random());
+        int n = int(random() % 48), alpha = int(random() % 257);
+        StepTable(table, alpha, 256);
+
+        simd = before;
+        scalar = before;
+        VectorRows::AlphaPixels(Simd::Best(), n, in.data(), simd.data(), nullptr, -1);
+        VectorRows::AlphaPixels(Simd::Level::Plain, n, in.data(), scalar.data(), nullptr, -1);
+        if (simd != scalar && differed++ < 3)
+            report += std::format(" alpha(null) of {};", n);
+
+        simd = before;
+        scalar = before;
+        VectorRows::AlphaPixels(Simd::Best(), n, in.data(), simd.data(), table, alpha);
+        VectorRows::AlphaPixels(Simd::Level::Plain, n, in.data(), scalar.data(), table, -1);
+        if (simd != scalar && differed++ < 3)
+            report += std::format(" alpha(step {}) of {};", alpha, n);
+
+        simd = before;
+        scalar = before;
+        VectorRows::ColourAlpha(Simd::Best(), n, simd.data(), in[1], in[2], in[3], alpha & 0xFF);
+        VectorRows::ColourAlpha(Simd::Level::Plain, n, scalar.data(), in[1], in[2], in[3], alpha & 0xFF);
+        if (simd != scalar && differed++ < 3)
+            report += std::format(" colour of {} at {};", n, alpha & 0xFF);
     }
     return differed == 0 ? std::string() : std::format(" {} sprite runs differed:", differed) + report;
 #else
@@ -679,9 +727,12 @@ void ScnVm::DrawSprite(int entry, int flags, const void* targetPointer)
         else
             DrawRowPlain(pointer, at, skip, visible, mode);
     };
+    if (rows <= 0 || visible <= 0)
+        return;
+    EnsureRows(dst, target.Pitch, rows, visible * 3);
     // Each row of a frame goes into its own destination row, so a large frame's rows are shared
     // out between the cores (the sprites themselves stay in order)
-    if (visible > 0 && target.Pitch >= visible * 3 && ParallelRows::Parts(rows, int64_t(rows) * visible) > 1)
+    if (target.Pitch >= visible * 3 && ParallelRows::Parts(rows, int64_t(rows) * visible) > 1)
     {
         std::vector<int> pointers(static_cast<size_t>(rows));
         for (int i = 0; i < rows; i++)
@@ -692,6 +743,23 @@ void ScnVm::DrawSprite(int entry, int flags, const void* targetPointer)
         });
         return;
     }
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    if ((!mode || mode->Mode != SpriteBlend::Silhouette) && target.Pitch > 0)
+    {
+        int64_t totalDst = int64_t(rows - 1) * target.Pitch + int64_t(visible) * 3;
+        uint8_t* dstBase = (totalDst > 0 && totalDst <= (1LL << 30)) ? m_memory->TryBlockMutable(uint32_t(dst), totalDst) : nullptr;
+        const uint8_t* rowTable = m_memory->TryBlock(uint32_t(row), int64_t(rows) * 4);
+        if (dstBase || rowTable)
+        {
+            for (int i = 0; i < rows; i++)
+            {
+                int p = rowTable ? int(LittleEndian::ToUInt32(rowTable + size_t(i) * 4)) : Read32(row + i * 4);
+                DrawRowPlain(p, dst + i * target.Pitch, skip, visible, mode, dstBase ? dstBase + int64_t(i) * target.Pitch : nullptr);
+            }
+            return;
+        }
+    }
+#endif
     for (; rows > 0; rows--, row += 4, dst += target.Pitch)
         drawRow(Read32(row), dst);
 }
@@ -717,6 +785,33 @@ const uint8_t* ScnVm::ReadRow(int p, int dst, int bytes, int pixels)
     // place; copied first when it shares bytes with the destination row (or runs past the top of
     // the 4 GB with the 16 bytes read past its runs). A length of 0 is a row the scripts made
     // themselves without one: its runs are walked over for its pixels
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    if (const uint8_t* hdr = m_memory->TryBlock(uint32_t(p), 8))
+    {
+        int len = LittleEndian::ToUInt16(hdr);
+        int n = 0;
+        if (len != 0)
+        {
+            n = len + 16;
+        }
+        else
+        {
+            // Fast path for single-run raw CreatePicture rows (len==0, code==0x8000 / 0x4000, count==pixels)
+            uint16_t code = LittleEndian::ToUInt16(hdr + 2);
+            int method = code >> 13;
+            int cnt = code & 0x7FF;
+            if (cnt == 0 && ((code >> 11) & 3) == 0 && (method == 4 || method == 2))
+            {
+                int runCount = int(LittleEndian::ToUInt32(hdr + 4));
+                if (runCount >= pixels && runCount <= 0x100000)
+                    n = 8 + runCount * (method == 4 ? 4 : 3) + 16;
+            }
+        }
+        if (n > 0 && (int64_t(p) + n <= dst || int64_t(dst) + bytes <= p))
+            if (const uint8_t* direct = m_memory->TryBlock(uint32_t(p), n))
+                return direct;
+    }
+#endif
     int n = Read16(p) + 16;
     if (n == 16)
     {
@@ -731,8 +826,14 @@ const uint8_t* ScnVm::ReadRow(int p, int dst, int bytes, int pixels)
         }
         n = at - p + 16;
     }
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    if ((int64_t(p) + n <= dst || int64_t(dst) + bytes <= p) && IsContiguous(p, n))
+        if (const uint8_t* direct = m_memory->TryBlock(uint32_t(p), n))
+            return direct;
+#else
     if ((int64_t(p) + n <= dst || int64_t(dst) + bytes <= p) && IsContiguous(p, n))
         return Bytes(p, n);
+#endif
     // the thread's own copy: a frame's rows may be drawn on several cores
     thread_local openshiina::Bytes rowSource;
     if (rowSource.size() < size_t(n))
@@ -741,7 +842,7 @@ const uint8_t* ScnVm::ReadRow(int p, int dst, int bytes, int pixels)
     return rowSource.data();
 }
 
-void ScnVm::DrawRowPlain(int p, int dst, int skip, int visible, const SpriteBlend* blend)
+void ScnVm::DrawRowPlain(int p, int dst, int skip, int visible, const SpriteBlend* blend, uint8_t* preMappedRow)
 {
     // One row (0x4409F6, or 0x440F9C with a blend): skip pixels of runs, then draw up to visible.
     // MMX alignment follows the destination's address
@@ -750,7 +851,7 @@ void ScnVm::DrawRowPlain(int p, int dst, int skip, int visible, const SpriteBlen
     int rowBytes = visible * 3;
     const uint8_t* src = ReadRow(p, dst, rowBytes, skip + visible);
     // drawn straight into script memory
-    uint8_t* row = Bytes(dst, rowBytes);
+    uint8_t* row = preMappedRow ? preMappedRow : Bytes(dst, rowBytes);
     int o = 2, d = 0;
     int remaining = visible;
     // Left clip: whole runs are passed over, a run that crosses the edge is drawn from it
@@ -872,6 +973,23 @@ void ScnVm::DrawRunAlpha(int method, int n, const uint8_t* src, int s, uint8_t* 
                 left -= 4;
             }
         }
+#if defined(__wasm_simd128__)
+        if (a >= 0 && a <= 256 && left >= 16)
+        {
+            v128_t va = wasm_i16x8_splat(uint16_t(a));
+            v128_t vb = wasm_i16x8_splat(uint16_t(b));
+            for (; left >= 16; at += 16, left -= 16)
+            {
+                v128_t sv = wasm_v128_load(src + s + at);
+                v128_t dv = wasm_v128_load(row + d + at);
+                v128_t lo = wasm_u16x8_shr(
+                    wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(sv), va), wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(dv), vb)), 8);
+                v128_t hi = wasm_u16x8_shr(
+                    wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(sv), va), wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(dv), vb)), 8);
+                wasm_v128_store(row + d + at, wasm_u8x16_narrow_i16x8(lo, hi));
+            }
+        }
+#endif
         for (; left >= 8; at += 8, left -= 8)
             for (int q = 0; q < 8; q++)
                 row[d + at + q] = block(at + q);
@@ -906,7 +1024,42 @@ void ScnVm::DrawRunAlpha(int method, int n, const uint8_t* src, int s, uint8_t* 
         int abs = address;
         for (; (abs & 7) != 0; left--, d += 3, abs += 3)
             tablePixel(d);
-        for (int groups = left >> 3; groups > 0; groups--, d += 24, abs += 24)
+        int groups = left >> 3;
+#if defined(__wasm_simd128__)
+        if (b >= 0 && b <= 256 && groups >= 2)
+        {
+            uint8_t c48[48];
+            for (int q = 0; q < 48; q += 3)
+            {
+                c48[q] = c0;
+                c48[q + 1] = c1;
+                c48[q + 2] = c2;
+            }
+            v128_t kc0 = wasm_v128_load(c48);
+            v128_t kc1 = wasm_v128_load(c48 + 16);
+            v128_t kc2 = wasm_v128_load(c48 + 32);
+            v128_t vb = wasm_i16x8_splat(uint16_t(b));
+            for (; groups >= 2; groups -= 2, d += 48, abs += 48)
+            {
+                v128_t dv0 = wasm_v128_load(row + d);
+                v128_t r0 = wasm_i8x16_add(wasm_u8x16_narrow_i16x8(wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(dv0), vb), 8),
+                                                                   wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(dv0), vb), 8)),
+                                           kc0);
+                wasm_v128_store(row + d, r0);
+                v128_t dv1 = wasm_v128_load(row + d + 16);
+                v128_t r1 = wasm_i8x16_add(wasm_u8x16_narrow_i16x8(wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(dv1), vb), 8),
+                                                                   wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(dv1), vb), 8)),
+                                           kc1);
+                wasm_v128_store(row + d + 16, r1);
+                v128_t dv2 = wasm_v128_load(row + d + 32);
+                v128_t r2 = wasm_i8x16_add(wasm_u8x16_narrow_i16x8(wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(dv2), vb), 8),
+                                                                   wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(dv2), vb), 8)),
+                                           kc2);
+                wasm_v128_store(row + d + 32, r2);
+            }
+        }
+#endif
+        for (; groups > 0; groups--, d += 24, abs += 24)
             for (int q = 0; q < 24; q++)
             {
                 uint8_t c = q % 3 == 0 ? c0 : q % 3 == 1 ? c1 : c2;
@@ -917,7 +1070,7 @@ void ScnVm::DrawRunAlpha(int method, int n, const uint8_t* src, int s, uint8_t* 
         return;
     }
     case 4:
-        DrawAlphaPixels(n, src, s, row, d, blend.T1);
+        DrawAlphaPixels(n, src, s, row, d, blend.T1, (blend.AlphaValue >= 0 && blend.AlphaValue <= 256) ? blend.AlphaValue : -1);
         return;
     default:
     {
@@ -1026,7 +1179,22 @@ void ScnVm::DrawRunAdd(int method, int n, const uint8_t* src, int s, uint8_t* ro
             for (; ((address + k) & 7) != 0; k++)
                 row[d + k] = AddSaturated(row[d + k], t1[src[s + k]]);
             int a = blend.AlphaValue;
-            for (int end = k + ((bytes - k) & ~7); k < end; k++)
+            int end = k + ((bytes - k) & ~7);
+#if defined(__wasm_simd128__)
+            if (a >= 0 && a <= 256 && k + 16 <= end)
+            {
+                v128_t va = wasm_i16x8_splat(uint16_t(a));
+                for (; k + 16 <= end; k += 16)
+                {
+                    v128_t sv = wasm_v128_load(src + s + k);
+                    v128_t dv = wasm_v128_load(row + d + k);
+                    v128_t lo = wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(sv), va), 8);
+                    v128_t hi = wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(sv), va), 8);
+                    wasm_v128_store(row + d + k, wasm_u8x16_add_sat(dv, wasm_u8x16_narrow_i16x8(lo, hi)));
+                }
+            }
+#endif
+            for (; k < end; k++)
                 row[d + k] = AddSaturated(row[d + k], (src[s + k] * a & 0xFFFF) >> 8);
         }
         for (; k < bytes; k++)
@@ -1085,13 +1253,25 @@ void ScnVm::DrawRunOpaque(int method, int n, const uint8_t* src, int s, uint8_t*
         }
         return;
     case 4:
-        for (int i = 0; i < n; i++, s += 4, d += 3)
+    {
+        int i = 0;
+#if defined(__wasm_simd128__)
+        for (; i + 4 <= n; i += 4, s += 16, d += 12)
+        {
+            v128_t v = wasm_v128_load(src + s);
+            v128_t bgr = wasm_i8x16_shuffle(v, v, 1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 0, 0, 0, 0);
+            wasm_v128_store64_lane(row + d, bgr, 0);
+            wasm_v128_store32_lane(row + d + 8, bgr, 2);
+        }
+#endif
+        for (; i < n; i++, s += 4, d += 3)
         {
             row[d] = src[s + 1];
             row[d + 1] = src[s + 2];
             row[d + 2] = src[s + 3];
         }
         return;
+    }
     default:
         for (int i = 0; i < n; i++, d += 3)
         {
@@ -1434,6 +1614,10 @@ void ScnVm::StretchCopy(int dst, int x, int y, int w, int h, int src, int sx, in
         return;
     int dw = SurfaceField(dst, 7), dh = SurfaceField(dst, 8), dp = SurfaceField(dst, 10), d0 = SurfaceField(dst, 2);
     int swid = SurfaceField(src, 7), shei = SurfaceField(src, 8), spitch = SurfaceField(src, 10), s0 = SurfaceField(src, 2);
+    if (dst != 0 && dst != 1 && sx == 0 && sy == 0 && sw >= ScreenWidth * 9 / 10 && sh >= ScreenHeight * 9 / 10
+        && std::abs(w) >= 64 && std::abs(h) >= 48 && std::abs(w) * 2 <= ScreenWidth && std::abs(h) * 2 <= ScreenHeight
+        && swid >= ScreenWidth && shei >= ScreenHeight)
+        CaptureSaveThumbnailSource(s0, spitch, 24, std::min(ScreenWidth, sw), std::min(ScreenHeight, sh));
     for (int row = 0; row < std::abs(h); row++)
     {
         int ty = y + row;
@@ -1445,8 +1629,8 @@ void ScnVm::StretchCopy(int dst, int x, int y, int w, int h, int src, int sx, in
         int to = d0 + ty * dp, from = s0 + fy * spitch;
         if (dw > 0 && swid > 0 && IsContiguous(to, dw * 3) && IsContiguous(from, swid * 3))
         {
-            uint8_t* target = Bytes(to, dw * 3);
             const uint8_t* source = Bytes(from, swid * 3);
+            uint8_t* target = Bytes(to, dw * 3);
             for (int col = 0; col < std::abs(w); col++)
             {
                 int tx = x + col, fx = sx + int(int64_t(col) * sw / w);
@@ -1481,6 +1665,10 @@ void ScnVm::SoftStretch(int dst, int dx, int dy, int dw, int dh, int src, int sx
     // destination, rows from the scaled source row (FUN_0041E180, quirks kept)
     if (dw == 0 || dh == 0)
         return;
+    if (dst != 0 && dst != 1 && sx == 0 && sy == 0 && sw >= ScreenWidth * 9 / 10 && sh >= ScreenHeight * 9 / 10
+        && std::abs(dw) >= 64 && std::abs(dh) >= 48 && std::abs(dw) * 2 <= ScreenWidth && std::abs(dh) * 2 <= ScreenHeight
+        && SurfaceField(src, 7) >= ScreenWidth && SurfaceField(src, 8) >= ScreenHeight)
+        CaptureSaveThumbnailSource(SurfaceField(src, 2), SurfaceField(src, 10), 24, std::min(ScreenWidth, sw), std::min(ScreenHeight, sh));
     int xstep = int((int64_t(sw) << 16) / dw), ystep = int((int64_t(sh) << 16) / dh);
     int width = SurfaceField(dst, 7);
     std::vector<int> table(size_t(std::max(width, 0)));
@@ -1727,8 +1915,13 @@ void ScnVm::RegisterSprites()
         int srcPitch = vm.SurfaceField(srcSurface, 10), dstPitch = vm.SurfaceField(dstSurface, 10);
         int src = vm.SurfaceField(srcSurface, 2) + sy * srcPitch + sx * bytes;
         int dst = vm.SurfaceField(dstSurface, 2) + t * dstPitch + l * (vm.SurfaceField(dstSurface, 9) >> 3);
-        for (; rows > 0; rows--, src += srcPitch, dst += dstPitch)
-            vm.CopyMemory(dst, src, bytes * width);
+        int rowBytes = bytes * width;
+        vm.EnsureRows(dst, dstPitch, rows, rowBytes);
+        if (rowBytes == srcPitch && srcPitch == dstPitch && srcPitch > 0)
+            vm.CopyMemory(dst, src, rows * srcPitch);
+        else
+            for (; rows > 0; rows--, src += srcPitch, dst += dstPitch)
+                vm.CopyMemory(dst, src, rowBytes);
         if (dstSurface == vm.DisplaySurface())
         {
             // Not the original's (FUN_00417900 only draws): the window is repainted where the copy went

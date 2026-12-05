@@ -35,6 +35,7 @@ private:
 
     std::string m_name;
     std::FILE* m_file = nullptr;
+    bool m_useVfs = false;
     int64_t m_length = 0;
     // The cached window: m_window holds the file's bytes from m_windowOffset
     Bytes m_window;

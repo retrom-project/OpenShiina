@@ -884,6 +884,201 @@ private:
 
 // ---- Mpeg1Video ----
 
+class Mpeg1Video::StreamPump
+{
+public:
+    StreamPump(std::unique_ptr<ArcView> view, std::function<void(const uint8_t*, size_t)> onAudio)
+        : m_view(std::move(view)), m_onAudio(std::move(onAudio))
+    {
+        uint8_t head[4] = {};
+        uint32_t got = m_view->Read(0, head, 4);
+        m_rawVideo = got >= 4 && head[0] == 0 && head[1] == 0 && head[2] == 1 && head[3] == 0xB3;
+    }
+
+    bool HasAudio() const { return m_hasAudio; }
+    bool Eof() const { return m_eof; }
+
+    void Reset()
+    {
+        m_filePos = 0;
+        m_rawBuf.clear();
+        m_rawPos = 0;
+        m_videoId = -1;
+        m_audioId = -1;
+        m_eof = false;
+    }
+
+    /// Reads bounded <=64 KiB chunks until videoOut has at least minValidBytes (excluding Padding) or EOF.
+    void Fill(Bytes& videoOut, int& endBits, size_t minValidBytes)
+    {
+        if (m_eof)
+            return;
+        size_t valid = size_t(endBits >> 3);
+        if (videoOut.size() < valid + size_t(Mpeg1Video::Padding))
+            videoOut.resize(valid + size_t(Mpeg1Video::Padding), 0);
+        while (!m_eof && valid < minValidBytes)
+        {
+            if (m_rawVideo)
+            {
+                uint8_t chunk[65536];
+                uint32_t got = m_view->Read(m_filePos, chunk, sizeof chunk);
+                if (got == 0)
+                {
+                    m_eof = true;
+                    break;
+                }
+                m_filePos += got;
+                videoOut.resize(valid + got + size_t(Mpeg1Video::Padding), 0);
+                std::memcpy(videoOut.data() + valid, chunk, got);
+                valid += got;
+                continue;
+            }
+            if (!PumpPsStep(videoOut, valid))
+                break;
+        }
+        if (videoOut.size() != valid + size_t(Mpeg1Video::Padding))
+            videoOut.resize(valid + size_t(Mpeg1Video::Padding), 0);
+        std::memset(videoOut.data() + valid, 0, size_t(Mpeg1Video::Padding));
+        endBits = int(valid * 8);
+    }
+
+private:
+    bool ReadMoreRaw()
+    {
+        if (m_rawPos > 0)
+        {
+            m_rawBuf.erase(m_rawBuf.begin(), m_rawBuf.begin() + std::ptrdiff_t(m_rawPos));
+            m_rawPos = 0;
+        }
+        uint8_t chunk[65536];
+        uint32_t got = m_view->Read(m_filePos, chunk, sizeof chunk);
+        if (got == 0)
+        {
+            m_eof = true;
+            return false;
+        }
+        m_filePos += got;
+        m_rawBuf.insert(m_rawBuf.end(), chunk, chunk + got);
+        return true;
+    }
+
+    bool EnsureRaw(size_t need)
+    {
+        while (m_rawBuf.size() - m_rawPos < need)
+            if (!ReadMoreRaw())
+                return false;
+        return true;
+    }
+
+    bool PumpPsStep(Bytes& videoOut, size_t& valid)
+    {
+        for (;;)
+        {
+            if (!EnsureRaw(4))
+                return false;
+            if (m_rawBuf[m_rawPos] != 0 || m_rawBuf[m_rawPos + 1] != 0 || m_rawBuf[m_rawPos + 2] != 1)
+            {
+                m_rawPos++;
+                continue;
+            }
+            int code = m_rawBuf[m_rawPos + 3];
+            if (code == 0xB9)
+            {
+                m_eof = true;
+                return false;
+            }
+            if (code == 0xBA)
+            {
+                if (!EnsureRaw(14))
+                    return false;
+                if ((m_rawBuf[m_rawPos + 4] & 0xC0) == 0x40)
+                {
+                    size_t skip = 14 + (m_rawBuf[m_rawPos + 13] & 7);
+                    if (!EnsureRaw(skip))
+                        return false;
+                    m_rawPos += skip;
+                }
+                else
+                    m_rawPos += 12;
+                continue;
+            }
+            if (code < 0xBB)
+            {
+                m_rawPos += 4;
+                continue;
+            }
+            if (!EnsureRaw(6))
+                return false;
+            size_t length = size_t(m_rawBuf[m_rawPos + 4]) << 8 | m_rawBuf[m_rawPos + 5];
+            size_t totalPacket = 6 + length;
+            if (!EnsureRaw(totalPacket))
+            {
+                // Partial last packet at EOF: clamp to available bytes.
+                totalPacket = m_rawBuf.size() - m_rawPos;
+                if (totalPacket <= 6)
+                    return false;
+            }
+            size_t start = m_rawPos + 6;
+            size_t end = m_rawPos + totalPacket;
+            m_rawPos = end;
+            bool isVideo = code >= 0xE0 && code <= 0xEF;
+            bool isAudio = code >= 0xC0 && code <= 0xDF;
+            if (!isVideo && !isAudio)
+                continue;
+            if (isVideo && (m_videoId == -1 ? (m_videoId = code) : m_videoId) != code)
+                continue;
+            if (isAudio && (m_audioId == -1 ? (m_audioId = code) : m_audioId) != code)
+                continue;
+            size_t p = start;
+            if (p < end && (m_rawBuf[p] & 0xC0) == 0x80)
+            {
+                if (p + 3 > end)
+                    continue;
+                p += 3 + m_rawBuf[p + 2];
+            }
+            else
+            {
+                while (p < end && m_rawBuf[p] == 0xFF)
+                    p++;
+                if (p < end && (m_rawBuf[p] & 0xC0) == 0x40)
+                    p += 2;
+                if (p < end)
+                {
+                    int flags = m_rawBuf[p] & 0xF0;
+                    p += flags == 0x20 ? 5 : flags == 0x30 ? 10 : 1;
+                }
+            }
+            if (p < end)
+            {
+                size_t payloadLen = end - p;
+                if (isVideo)
+                {
+                    videoOut.resize(valid + payloadLen + size_t(Mpeg1Video::Padding), 0);
+                    std::memcpy(videoOut.data() + valid, m_rawBuf.data() + p, payloadLen);
+                    valid += payloadLen;
+                    return true;
+                }
+                else
+                {
+                    m_hasAudio = true;
+                    if (m_onAudio)
+                        m_onAudio(m_rawBuf.data() + p, payloadLen);
+                }
+            }
+        }
+    }
+
+    std::unique_ptr<ArcView> m_view;
+    std::function<void(const uint8_t*, size_t)> m_onAudio;
+    bool m_rawVideo = false;
+    bool m_hasAudio = false;
+    bool m_eof = false;
+    int64_t m_filePos = 0;
+    Bytes m_rawBuf;
+    size_t m_rawPos = 0;
+    int m_videoId = -1, m_audioId = -1;
+};
+
 namespace {
 
 Bytes Padded(const Bytes& stream)
@@ -899,6 +1094,50 @@ Mpeg1Video::Mpeg1Video(const Bytes& stream) : Mpeg1Video(Padded(stream), int(str
 
 Mpeg1Video::Mpeg1Video(MpegSystemStream&& system) : Mpeg1Video(std::move(system.VideoPadded), system.VideoLength) {}
 
+Mpeg1Video::Mpeg1Video(std::unique_ptr<ArcView> view, std::function<void(const uint8_t*, size_t)> onAudio)
+    : m_pump(std::make_unique<StreamPump>(std::move(view), std::move(onAudio)))
+{
+    m_data.assign(size_t(Padding), 0);
+    m_end = 0;
+    EnsureBuffered(262144);
+    if (!NextStartCode(0xB3))
+        throw InvalidDataError("No MPEG-1 sequence header");
+    ReadSequenceHeader();
+    m_bit = 0;
+}
+
+Mpeg1Video::~Mpeg1Video() = default;
+
+bool Mpeg1Video::HasAudio() const { return m_pump && m_pump->HasAudio(); }
+
+void Mpeg1Video::EnsureBuffered(int minBytesAhead)
+{
+    if (!m_pump || m_pump->Eof())
+        return;
+    int curByte = m_bit >> 3;
+    int avail = (m_end >> 3) - curByte;
+    if (avail >= minBytesAhead)
+        return;
+    m_pump->Fill(m_data, m_end, size_t(curByte + minBytesAhead));
+}
+
+void Mpeg1Video::CompactBuffer()
+{
+    if (!m_pump)
+        return;
+    int consumed = m_bit >> 3;
+    if (consumed < 262144)
+        return;
+    int validBytes = m_end >> 3;
+    int keep = std::max(0, validBytes - consumed);
+    if (keep > 0)
+        std::memmove(m_data.data(), m_data.data() + consumed, size_t(keep));
+    m_data.resize(size_t(keep + Padding), 0);
+    std::memset(m_data.data() + keep, 0, size_t(Padding));
+    m_bit -= consumed * 8;
+    m_end = keep * 8;
+}
+
 Mpeg1Video::Mpeg1Video(Bytes data, int length) : m_data(std::move(data)), m_end(length * 8)
 {
     if (!NextStartCode(0xB3))
@@ -912,12 +1151,21 @@ void Mpeg1Video::Rewind()
     m_bit = 0;
     m_older = m_newer = nullptr;
     m_flushed = false;
+    if (m_pump)
+    {
+        m_pump->Reset();
+        m_data.assign(size_t(Padding), 0);
+        m_end = 0;
+        EnsureBuffered(262144);
+    }
 }
 
 const MpegFrame* Mpeg1Video::Next()
 {
     for (;;)
     {
+        CompactBuffer();
+        EnsureBuffered(512 * 1024);
         int code = NextStartCode(-1) ? m_data[size_t(m_bit >> 3) - 1] : -1;
         if (code == -1)
         {
@@ -931,8 +1179,11 @@ const MpegFrame* Mpeg1Video::Next()
         if (code == 0xB3)
             ReadSequenceHeader();
         else if (code == 0x00)
+        {
+            EnsureBuffered(512 * 1024);
             if (const MpegFrame* frame = DecodePicture())
                 return frame;
+        }
     }
 }
 

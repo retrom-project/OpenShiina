@@ -108,20 +108,7 @@ public:
         Rescale();
     }
 
-    int SymbolAt(uint32_t target) const
-    {
-        // The last symbol whose totals start at or below the target
-        int low = 0, high = Symbols;
-        while (high - low > 1)
-        {
-            int middle = (low + high) >> 1;
-            if (target < m_from[middle])
-                high = middle;
-            else
-                low = middle;
-        }
-        return low;
-    }
+    int SymbolAt(uint32_t target) const { return int(m_symLut[target]); }
 
     std::pair<uint32_t, uint32_t> Interval(int symbol) const { return {m_from[symbol], m_from[symbol + 1] - m_from[symbol]}; }
 
@@ -157,6 +144,8 @@ private:
         }
         m_growing[0] = m_growing[0] >> 1 | 1;
         unused -= m_growing[0];
+        for (int s = 0; s < Symbols; s++)
+            std::fill(m_symLut + m_from[s], m_symLut + m_from[s + 1], uint16_t(s));
         // The totals the halved counts leave are shared out over the next interval
         m_step = unused / uint32_t(m_interval);
         m_stillToSpread = int(unused % uint32_t(m_interval));
@@ -166,6 +155,7 @@ private:
     // m_from[s] .. m_from[s + 1]: the totals of symbol s; m_growing[s]: its count meanwhile
     uint32_t m_from[Symbols + 1] = {};
     uint32_t m_growing[Symbols] = {};
+    uint16_t m_symLut[Total] = {};
     int m_interval = Symbols >> 4 | 2;
     int m_leftUntilRescale = 0, m_stillToSpread = 0;
     uint32_t m_step = 0;

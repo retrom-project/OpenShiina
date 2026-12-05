@@ -26,7 +26,7 @@ std::string DllName(const std::string& dll)
         uint8_t b = uint8_t(dll[k]);
         lower += char(b >= 'A' && b <= 'Z' ? b + 32 : b);
         // A Shift-JIS character's second byte stays as it is
-        if (((b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC)) && k + 1 < dll.size())
+        if (Text::IsLeadByte(b) && k + 1 < dll.size())
             lower += dll[++k];
     }
     std::string name;
@@ -107,26 +107,31 @@ std::string Utf16ToUtf8(const std::u16string& text)
     return out;
 }
 
-/// A Windows code page: the system's ones (0 ANSI, 1 OEM, 3 the thread's) are Japanese, 932.
-bool IsCp932(int codePage) { return codePage == 0 || codePage == 1 || codePage == 3 || codePage == 932; }
+Text::Encoding ResolveCodePage(int codePage)
+{
+    switch (codePage)
+    {
+    case 0: case 1: case 3: return Text::GetActiveEncoding();
+    case 932: return Text::Encoding::Cp932;
+    case 936: return Text::Encoding::Gbk;
+    case 950: return Text::Encoding::Big5;
+    case 65001: return Text::Encoding::Utf8;
+    default: return Text::GetActiveEncoding();
+    }
+}
 
 std::u16string DecodeCodePage(int codePage, const openshiina::Bytes& bytes)
 {
     std::string_view raw(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-    if (IsCp932(codePage))
-        return Utf8ToUtf16(Text::Cp932ToUtf8(raw));
-    if (codePage == 65001)
-        return Utf8ToUtf16(raw);
-    throw std::runtime_error("Code page " + std::to_string(codePage) + " is not supported yet");
+    Text::Encoding enc = ResolveCodePage(codePage);
+    return enc == Text::Encoding::Utf8 ? Utf8ToUtf16(raw) : Utf8ToUtf16(Text::ToUtf8(raw, enc));
 }
 
 std::string EncodeCodePage(int codePage, const std::u16string& text)
 {
-    if (IsCp932(codePage))
-        return Text::Utf8ToCp932(Utf16ToUtf8(text));
-    if (codePage == 65001)
-        return Utf16ToUtf8(text);
-    throw std::runtime_error("Code page " + std::to_string(codePage) + " is not supported yet");
+    Text::Encoding enc = ResolveCodePage(codePage);
+    std::string utf8 = Utf16ToUtf8(text);
+    return enc == Text::Encoding::Utf8 ? utf8 : Text::FromUtf8(utf8, enc);
 }
 
 /// A bounds-checked little-endian read of a PE file (the C# player's BitConverter throws).
@@ -614,7 +619,7 @@ std::optional<int> ScnVm::DllCall(const std::string& dll, const std::string& fun
         int path = Arg(0), name = path;
         for (int p = path, b; (b = ReadByte(p)) != 0; p++)
         {
-            if ((b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC))
+            if (Text::IsLeadByte(uint8_t(b)))
             {
                 if (ReadByte(++p) == 0)
                     break;

@@ -153,7 +153,7 @@ static bool V236a(const std::string& game)
 std::string ScnOpcodes::TableName(const std::string& version, const std::string& game)
 {
     return StartsWith(version, "2.36") && V236a(game) ? "ops_v236a"
-        : StartsWith(version, "2.47") || StartsWith(version, "2.46") || StartsWith(version, "2.45") || StartsWith(version, "2.36") ? "ops_v247"
+        : StartsWith(version, "2.48") || StartsWith(version, "2.47") || StartsWith(version, "2.46") || StartsWith(version, "2.45") || StartsWith(version, "2.36") ? "ops_v247"
         : StartsWith(version, "2.44") ? "ops_v244"
         : StartsWith(version, "2.34") ? "ops_v234"
         : StartsWith(version, "2.35") ? "ops_v235"

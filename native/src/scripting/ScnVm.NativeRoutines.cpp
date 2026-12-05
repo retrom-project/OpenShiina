@@ -24,7 +24,7 @@ namespace {
 
 uint32_t ByteSwap(uint32_t v) { return v << 24 | (v & 0xFF00) << 8 | (v >> 8 & 0xFF00) | v >> 24; }
 
-bool IsLead(int b) { return (b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC); }
+bool IsLead(int b) { return Text::IsLeadByte(uint8_t(b)); }
 
 /// a-z to A-Z (the x86 code compares signed bytes: 80-FF stay).
 void UpperAscii(uint8_t* bytes, size_t length)
@@ -786,8 +786,8 @@ void ScnVm::RegisterNativeRoutines()
         }
         if (dst == src)
             return;
-        uint8_t* to = vm.Bytes(dst, int(extent));
         const uint8_t* from = vm.Bytes(src, int(extent));
+        uint8_t* to = vm.Bytes(dst, int(extent));
         // (steps of 0 copy the same pixel again: once is the same)
         uint32_t rows = rowStep == 0 ? 1 : down, columns = step == 0 ? 1 : across;
         int64_t row = 0;
@@ -1584,9 +1584,9 @@ void ScnVm::EnlargeThreeHalves(ScnContext& c, const ScnNativeArgs& a, int pairs,
         int from = src + y * (2 * srcStride - srcBack), to = dst + y * (3 * dstStride - dstBack);
         ReadBytes(from, top.data(), inBytes);
         ReadBytes(from + srcStride, bottom.data(), inBytes);
-        uint8_t* r0 = Bytes(to, outBytes);
-        uint8_t* r1 = Bytes(to + dstStride, outBytes);
-        uint8_t* r2 = Bytes(to + 2 * dstStride, outBytes);
+        uint8_t* r0 = Bytes(to, 2 * dstStride + outBytes);
+        uint8_t* r1 = r0 + dstStride;
+        uint8_t* r2 = r0 + 2 * dstStride;
         for (int i = 0, o = 0; i < inBytes; i += 8, o += 12)
             for (int k = 0; k < 4; k++)
             {
@@ -1655,6 +1655,8 @@ void ScnVm::ThumbnailAt(ScnContext& c, const ScnNativeArgs& a, int block, int co
         RunX86(c, a);
         return;
     }
+    if (columns * block >= ScreenWidth * 3 / 4 && rows * block >= ScreenHeight * 3 / 4 && stride >= ScreenWidth * 3)
+        CaptureSaveThumbnailSource(src, stride, 24, std::min(ScreenWidth, columns * block), std::min(ScreenHeight, rows * block));
     auto picture = ReadBytes(src, stride * (inRows - 1) + columns * block * 3);
     // Rows apart: the bytes between them stay as they are
     openshiina::Bytes output = dstStride == rowBytes ? openshiina::Bytes(static_cast<size_t>(outBytes)) : ReadBytes(dst, outBytes);
@@ -1702,7 +1704,12 @@ void ScnVm::BlankS25(ScnContext& c, const ScnNativeArgs& a, bool clear)
         RunX86(c, a);
         return;
     }
-    // (the picture cleared first, 8 MB for a 1920 x 1080 one: on several cores in one piece of memory)
+    // (the picture cleared first, 8 MB for a 1920 x 1080 one: on several cores in one piece of memory;
+    // on portable/Wasm32 memory, FillMemory(0) discards whole pages without committing unused zero RAM)
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    if (clear)
+        FillMemory(dst, bytes, 0);
+#else
     if (clear && bytes >= (1 << 20) && IsContiguous(dst, bytes))
     {
         uint8_t* block = Bytes(dst, bytes);
@@ -1715,6 +1722,7 @@ void ScnVm::BlankS25(ScnContext& c, const ScnNativeArgs& a, bool clear)
     }
     else if (clear)
         FillMemory(dst, bytes, 0);
+#endif
     Write32(dst, 0x353253);
     Write32(dst + 4, frames);
     int frame = dst + 8 + 4 * frames;

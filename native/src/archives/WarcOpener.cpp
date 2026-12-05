@@ -51,6 +51,34 @@ Bytes Inflate(const uint8_t* input, size_t length, size_t stopAt = SIZE_MAX)
     return out;
 }
 
+/// Inflate a zlib stream directly into a pre-sized output buffer (zero intermediate copies).
+void InflateInto(const uint8_t* input, size_t length, uint8_t* output, size_t outputSize)
+{
+    if (outputSize == 0)
+        return;
+    // Direct single-pass non-wrapping decompression (skips mz_inflate's 32 KiB ring-buffer copy
+    // and redundant Adler-32 pass); falls back to mz_inflate for truncated streams.
+    if (tinfl_decompress_mem_to_mem(output, outputSize, input, length, TINFL_FLAG_PARSE_ZLIB_HEADER) != TINFL_DECOMPRESS_MEM_TO_MEM_FAILED)
+        return;
+    mz_stream stream{};
+    if (mz_inflateInit(&stream) != MZ_OK)
+        throw InvalidDataError("zlib cannot start");
+    stream.next_in = input;
+    stream.avail_in = unsigned(length);
+    stream.next_out = output;
+    stream.avail_out = unsigned(outputSize);
+    int status = MZ_OK;
+    while (status == MZ_OK && stream.avail_out > 0)
+    {
+        status = mz_inflate(&stream, MZ_NO_FLUSH);
+        if (status == MZ_BUF_ERROR && stream.avail_in == 0)
+            break;
+    }
+    mz_inflateEnd(&stream);
+    if (status != MZ_OK && status != MZ_STREAM_END && status != MZ_BUF_ERROR)
+        throw InvalidDataError("Invalid zlib data");
+}
+
 class YlzReader
 {
 public:
@@ -58,61 +86,93 @@ public:
 
     void Unpack()
     {
-        GetCtlBit();
-        size_t dst = 0;
-        while (dst < m_output.size())
-        {
-            if (GetCtlBit())
+        const uint8_t* const srcData = m_input.data();
+        const size_t srcSize = m_input.size();
+        uint8_t* const dstData = m_output.data();
+        const size_t dstSize = m_output.size();
+        size_t src = m_src;
+        uint32_t ctl = 0, mask = 0;
+
+        auto take = [&]() -> uint8_t {
+            if (src >= srcSize)
+                throw InvalidDataError("Unexpected end of data");
+            return srcData[src++];
+        };
+        auto getCtlBit = [&]() -> bool {
+            bool bit = 0 != (ctl & mask);
+            mask >>= 1;
+            if (0 == mask)
             {
-                m_output[dst++] = Take();
+                if (src + 4 > srcSize)
+                    throw InvalidDataError("Unexpected end of data");
+                ctl = LittleEndian::ToUInt32(srcData + src);
+                src += 4;
+                mask = 0x80000000u;
+            }
+            return bit;
+        };
+        auto getBits = [&](int n) -> int {
+            int v = 0;
+            for (int i = 0; i < n; ++i)
+                v = (v << 1) | (getCtlBit() ? 1 : 0);
+            return v;
+        };
+
+        getCtlBit();
+        size_t dst = 0;
+        while (dst < dstSize)
+        {
+            if (getCtlBit())
+            {
+                dstData[dst++] = take();
                 continue;
             }
-            bool nextBit = GetCtlBit();
-            int offset = Take() | ~0xffff;
+            bool nextBit = getCtlBit();
+            int offset = take() | ~0xffff;
             int ah = 0xff;
             int count;
             if (nextBit)
             {
-                if (GetCtlBit())
-                    ah = (ah << 1) | GetBits(1);
-                else if (GetCtlBit())
+                if (getCtlBit())
+                    ah = (ah << 1) | getBits(1);
+                else if (getCtlBit())
                 {
-                    ah = (ah << 1) | GetBits(1);
+                    ah = (ah << 1) | getBits(1);
                     offset -= 0x200;
                 }
-                else if (GetCtlBit())
+                else if (getCtlBit())
                 {
-                    ah = (ah << 2) | GetBits(2);
+                    ah = (ah << 2) | getBits(2);
                     offset -= 0x400;
                 }
-                else if (GetCtlBit())
+                else if (getCtlBit())
                 {
-                    ah = (ah << 3) | GetBits(3);
+                    ah = (ah << 3) | getBits(3);
                     offset -= 0x800;
                 }
                 else
                 {
-                    ah = (ah << 4) | GetBits(4);
+                    ah = (ah << 4) | getBits(4);
                     offset -= 0x1000;
                 }
 
-                if (GetCtlBit())
+                if (getCtlBit())
                     count = 3;
-                else if (GetCtlBit())
+                else if (getCtlBit())
                     count = 4;
-                else if (GetCtlBit())
-                    count = 5 + GetBits(1);
-                else if (GetCtlBit())
-                    count = 7 + GetBits(2);
-                else if (GetCtlBit())
-                    count = 0x0b + GetBits(3);
+                else if (getCtlBit())
+                    count = 5 + getBits(1);
+                else if (getCtlBit())
+                    count = 7 + getBits(2);
+                else if (getCtlBit())
+                    count = 0x0b + getBits(3);
                 else
-                    count = 0x13 + Take();
+                    count = 0x13 + take();
             }
-            else if (GetCtlBit())
+            else if (getCtlBit())
             {
                 ah <<= 3;
-                ah |= GetBits(3);
+                ah |= getBits(3);
                 ah = (ah - 1) & 0xff;
                 count = 2;
             }
@@ -121,9 +181,29 @@ public:
             else
                 count = 2;
             offset += (ah & 0xff) << 8;
-            Binary::CopyOverlapped(m_output, ptrdiff_t(dst) + offset, ptrdiff_t(dst), count);
+            ptrdiff_t ref = ptrdiff_t(dst) + offset;
+            if (offset < 0 && ref >= 0 && dst + size_t(count) <= dstSize)
+            {
+                size_t dist = size_t(-offset);
+                if (dist >= size_t(count))
+                    std::memcpy(dstData + dst, dstData + size_t(ref), size_t(count));
+                else if (dist == 1)
+                    std::memset(dstData + dst, dstData[size_t(ref)], size_t(count));
+                else
+                {
+                    uint8_t* d = dstData + dst;
+                    const uint8_t* s = dstData + size_t(ref);
+                    for (int k = 0; k < count; ++k)
+                        d[k] = s[k];
+                }
+            }
+            else
+                Binary::CopyOverlapped(m_output, ref, ptrdiff_t(dst), count);
             dst += size_t(count);
         }
+        m_src = src;
+        m_ctl = ctl;
+        m_mask = mask;
     }
 
 private:
@@ -265,15 +345,43 @@ public:
         // input, zeros stand in for the peek, but taking them is the error it always was
         uint64_t buffer = m_curbits == 0 ? 0 : m_cache & uint32_t((1ull << m_curbits) - 1);
         int bits = m_curbits;
-        for (size_t i = 0; i < m_dst.size(); ++i)
-        {
-            if (bits < TableBits && m_remaining > 0)
+        const uint8_t* const srcPtr = m_src.data();
+        const size_t srcSize = m_src.size();
+        uint8_t* const dstPtr = m_dst.data();
+        const size_t dstSize = m_dst.size();
+        const uint32_t* const tbl = table.data();
+        size_t pos = m_inputPos;
+        int64_t rem = m_remaining;
+        auto readNext32 = [&]() -> uint32_t {
+            if (rem >= 4 && pos + 4 <= srcSize)
             {
-                buffer = (buffer << 32) | ReadUInt32();
+                uint32_t v = LittleEndian::ToUInt32(srcPtr + pos);
+                pos += 4;
+                rem -= 4;
+                return v;
+            }
+            if (rem > 0)
+            {
+                uint32_t v = At(m_src, pos++);
+                int shift = 8;
+                while (--rem != 0)
+                {
+                    v |= uint32_t(At(m_src, pos++)) << shift;
+                    shift += 8;
+                }
+                return v;
+            }
+            throw InvalidDataError("Unexpected end of file");
+        };
+        for (size_t i = 0; i < dstSize; ++i)
+        {
+            if (bits < TableBits && rem > 0)
+            {
+                buffer = (buffer << 32) | readNext32();
                 bits += 32;
             }
             uint32_t peek = uint32_t(bits >= TableBits ? buffer >> (bits - TableBits) : buffer << (TableBits - bits)) & TableMask;
-            uint32_t item = table[peek];
+            uint32_t item = tbl[peek];
             int length = int(item >> 16);
             int node = int(item & 0xFFFF);
             if (length > bits)
@@ -283,16 +391,18 @@ public:
             {
                 if (bits == 0)
                 {
-                    if (m_remaining <= 0)
+                    if (rem <= 0)
                         throw InvalidDataError("Unexpected end of file");
-                    buffer = ReadUInt32();
+                    buffer = readNext32();
                     bits = 32;
                 }
                 --bits;
                 node = Tree(int(buffer >> bits) & 1, node);
             }
-            m_dst[i] = uint8_t(node);
+            dstPtr[i] = uint8_t(node);
         }
+        m_inputPos = pos;
+        m_remaining = rem;
     }
 
 private:
@@ -424,8 +534,7 @@ void UnpackYPK(Bytes& input, Bytes& output)
     }
     if (0x78 != At(input, 8))
         throw InvalidDataError("Invalid decryption scheme");
-    Bytes data = Inflate(input.data() + 8, input.size() - 8, output.size());
-    std::copy(data.begin(), data.end(), output.begin());
+    InflateInto(input.data() + 8, input.size() - 8, output.data(), output.size());
 }
 
 void UnpackYLZ(Bytes& input, Bytes& output)
@@ -466,12 +575,8 @@ bool WarcOpener::IsWarc(ArcView& file)
 
 std::optional<int> WarcOpener::ArchiveVersion(const std::string& path)
 {
-    std::FILE* file = Files::Open(path, "rb");
-    if (!file)
-        return std::nullopt;
     uint8_t head[8];
-    size_t got = std::fread(head, 1, 8, file);
-    std::fclose(file);
+    uint32_t got = Files::ReadAt(path, 0, head, 8);
     if (got != 8 || std::memcmp(head, "WARC 1.", 7) != 0)
         return std::nullopt;
     int minor = head[7] - '0';

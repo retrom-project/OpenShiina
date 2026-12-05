@@ -110,7 +110,7 @@ const openshiina::Bytes& Zenkaku()
     return table;
 }
 
-bool IsLead(int b) { return (b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC); }
+bool IsLead(int b) { return Text::IsLeadByte(uint8_t(b)); }
 
 // 0xFB403C / 0xFA0F90 (FUN_00408EB0): for destination alpha da and source alpha sa (index da | sa
 // << 8), the source's share of the result and the result's alpha
@@ -1233,7 +1233,7 @@ int ScnVm::TakeChar(int rec)
     int length = IsLead(b) ? 2 : 1;
     S(rec, RChar, 0);
     WriteBytes(rec + 4 * RChar, ReadBytes(p, length));
-    if (length == 1 && G(rec, RZenkaku) != 0 && (G(rec, RZenkakuSpace) != 0 || b != ' '))
+    if (length == 1 && Text::GetActiveEncoding() == Text::Encoding::Cp932 && G(rec, RZenkaku) != 0 && (G(rec, RZenkakuSpace) != 0 || b != ' '))
     {
         int i = b + (G(rec, RKatakana) != 0 ? 0x100 : 0);
         WriteBytes(rec + 4 * RChar, &Zenkaku()[size_t(2 * i)], 2);
@@ -1799,10 +1799,7 @@ void ScnVm::BitBlt(int dst, int x, int y, int width, int height, int src, int sx
     // A row read whole, then written: memmove where both are pieces of memory
     int bytes = width * 3;
     for (int row = 0; row < height; row++, d += dp, s += sp)
-        if (IsContiguous(d, bytes) && IsContiguous(s, bytes))
-            std::memmove(Bytes(d, bytes), Bytes(s, bytes), size_t(bytes));
-        else
-            WriteBytes(d, ReadBytes(s, bytes));
+        MoveMemory(d, s, bytes);
 }
 
 // A rectangle of the record's surface filled with its background colour (OBkColor), clipped
@@ -2241,6 +2238,7 @@ void ScnVm::StepTaskText(ScnContext& c)
     {
         c.Flags &= ~8;
         m_textWentOn = true;
+        GameplayTextEpoch++;
     }
 }
 
@@ -2281,6 +2279,7 @@ void ScnVm::RegisterText()
     // 0083 surface, text: draw the text over the next frames; the task waits (flag 8)
     Register(0x0083, [](ScnVm& vm, ScnContext& c, const ScnInstruction& i) {
         vm.MessagesSet++;
+        vm.GameplayTextEpoch++;
         c.TextSurface = vm.Value(c, i.Args[0]);
         int text = vm.Translated(vm.Value(c, i.Args[1]));
         int rec = vm.CurrentRecord(c);
@@ -2356,6 +2355,7 @@ void ScnVm::RegisterText()
     // 00A0 text: set the text and keep a snapshot of the record to redraw from
     Register(0x00A0, [](ScnVm& vm, ScnContext& c, const ScnInstruction& i) {
         vm.MessagesSet++;
+        vm.GameplayTextEpoch++;
         int text = vm.Translated(vm.Value(c, i.Args[0]));
         int rec = vm.CurrentRecord(c);
         vm.SetText(rec, -1, -1, text);
@@ -2383,6 +2383,7 @@ void ScnVm::RegisterText()
         int owner = vm.Value(c, i.Args[0]);
         int rec = vm.CurrentRecord(c);
         int snapshot = SnapshotRegion + c.TextRecord * SnapshotSize;
+        vm.GameplayTextEpoch++;
         vm.CopyMemory(rec, snapshot, RecordSize);
         size_t index = size_t(vm.G(rec, RIndex) % TextRecords);
         vm.m_lastKind[index] = ScnGaiji::Kind::None;

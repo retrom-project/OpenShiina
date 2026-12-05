@@ -98,11 +98,34 @@ uint8_t* ScnVm::Bytes(int address, int length)
     return m_memory->Block(uint32_t(address), length);
 }
 
+void ScnVm::EnsureRows(int start, int stride, int rows, int rowBytes)
+{
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    if (rows <= 0 || rowBytes <= 0)
+        return;
+    int64_t a = uint32_t(start);
+    int64_t b = a + int64_t(rows - 1) * int64_t(stride);
+    int64_t lo = std::min(a, b);
+    int64_t hi = std::max(a, b) + rowBytes;
+    if (lo >= 0 && hi > lo && hi <= ScnAddressSpace::Size && (hi - lo) <= (256ll << 20))
+        m_memory->Block(uint32_t(lo), hi - lo);
+#else
+    (void)start;
+    (void)stride;
+    (void)rows;
+    (void)rowBytes;
+#endif
+}
+
 // Blocks go a piece of memory at a time (to the top of the 4 GB); past the top they go on at
 // address 0, as 32-bit addresses do
 
 void ScnVm::WriteBytes(int address, const uint8_t* bytes, int length)
 {
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    if (length > 0)
+        m_memory->WriteBytes(uint32_t(address), bytes, length);
+#else
     while (length > 0)
     {
         int n = InPiece(address, length);
@@ -111,10 +134,15 @@ void ScnVm::WriteBytes(int address, const uint8_t* bytes, int length)
         length -= n;
         address += n;
     }
+#endif
 }
 
 void ScnVm::ReadBytes(int address, uint8_t* bytes, int length)
 {
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    if (length > 0)
+        m_memory->ReadBytes(uint32_t(address), bytes, length);
+#else
     while (length > 0)
     {
         int n = InPiece(address, length);
@@ -123,13 +151,20 @@ void ScnVm::ReadBytes(int address, uint8_t* bytes, int length)
         length -= n;
         address += n;
     }
+#endif
 }
 
 const uint8_t* ScnVm::ReadView(int address, int length, openshiina::Bytes& spare, int avoid, int avoidLength)
 {
     bool apart = avoidLength <= 0 || int64_t(address) + length <= avoid || int64_t(avoid) + avoidLength <= address;
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    if (apart && length > 0 && IsContiguous(address, length))
+        if (const uint8_t* direct = m_memory->TryBlock(uint32_t(address), length))
+            return direct;
+#else
     if (apart && IsContiguous(address, length))
         return Bytes(address, length);
+#endif
     if (spare.size() < size_t(length))
         spare.resize(size_t(length));
     ReadBytes(address, spare.data(), length);
@@ -162,6 +197,10 @@ openshiina::Bytes ScnVm::ReadBytes(int address, int count)
 
 void ScnVm::FillMemory(int dst, int count, uint8_t value)
 {
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    if (count > 0)
+        m_memory->FillBytes(uint32_t(dst), count, value);
+#else
     while (count > 0)
     {
         int n = InPiece(dst, count);
@@ -169,6 +208,7 @@ void ScnVm::FillMemory(int dst, int count, uint8_t value)
         count -= n;
         dst += n;
     }
+#endif
 }
 
 void ScnVm::CopyMemory(int dst, int src, int count)
@@ -193,6 +233,43 @@ void ScnVm::MoveMemory(int dst, int src, int count)
 {
     if (count <= 0 || dst == src)
         return;
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    if (IsContiguous(dst, count) && IsContiguous(src, count))
+    {
+        if (const uint8_t* srcPtr = m_memory->TryBlock(uint32_t(src), count))
+        {
+            if (uint8_t* dstPtr = m_memory->TryBlockMutable(uint32_t(dst), count))
+            {
+                std::memmove(dstPtr, srcPtr, size_t(count));
+                return;
+            }
+        }
+    }
+    constexpr int kChunk = 1 << 16;
+    uint8_t buf[kChunk];
+    uint32_t uDst = uint32_t(dst), uSrc = uint32_t(src);
+    bool overlapForward = uDst > uSrc && uint64_t(uDst) < uint64_t(uSrc) + uint64_t(count);
+    if (overlapForward)
+    {
+        for (int rem = count; rem > 0;)
+        {
+            int n = std::min(kChunk, rem);
+            rem -= n;
+            m_memory->ReadBytes(uint32_t(uSrc + uint32_t(rem)), buf, n);
+            m_memory->WriteBytes(uint32_t(uDst + uint32_t(rem)), buf, n);
+        }
+    }
+    else
+    {
+        for (int done = 0; done < count; done += kChunk)
+        {
+            int n = std::min(kChunk, count - done);
+            m_memory->ReadBytes(uint32_t(uSrc + uint32_t(done)), buf, n);
+            m_memory->WriteBytes(uint32_t(uDst + uint32_t(done)), buf, n);
+        }
+    }
+    return;
+#else
     if (IsContiguous(src, count) && IsContiguous(dst, count))
     {
         uint8_t* from = m_memory->Block(uint32_t(src), count);
@@ -202,6 +279,7 @@ void ScnVm::MoveMemory(int dst, int src, int count)
     }
     // across the top of the 4 GB: through a buffer
     WriteBytes(dst, ReadBytes(src, count));
+#endif
 }
 
 std::string ScnVm::ReadString(int address)
@@ -267,6 +345,65 @@ std::optional<int> ScnVm::PeCharacteristics(const openshiina::Bytes& exe)
     return int(LittleEndian::ToUInt16(&exe[size_t(pe) + 22]));
 }
 
+bool ScnVm::IsDisplaySurface(int address)
+{
+    uint32_t target = uint32_t(address);
+    for (int idx = 0; idx < 2; idx++)
+    {
+        int pixels = SurfaceField(idx, 2);
+        int height = SurfaceField(idx, 8);
+        int pitch = SurfaceField(idx, 10);
+        if (pixels == 0 || height <= 0 || pitch <= 0)
+            continue;
+        uint64_t start = uint32_t(pixels);
+        uint64_t end = start + uint64_t(height) * uint64_t(pitch);
+        if (uint64_t(target) >= start && uint64_t(target) < end)
+            return true;
+    }
+    return false;
+}
+
+void ScnVm::CaptureSaveThumbnailSource(int srcAddr, int srcStride, int srcBpp, int srcW, int srcH)
+{
+    int bytesPerPixel = srcBpp >> 3;
+    if (srcAddr == 0 || srcW <= 0 || srcH <= 0 || (bytesPerPixel != 3 && bytesPerPixel != 4))
+        return;
+    if (srcStride < srcW * bytesPerPixel || srcW > 4096 || srcH > 4096)
+        return;
+    openshiina::Bytes rgba(size_t(srcW) * size_t(srcH) * 4u);
+    openshiina::Bytes rowBuf(size_t(srcW) * size_t(bytesPerPixel));
+    int bright = 0;
+    int samples = 0;
+    int stepY = std::max(1, srcH / 32);
+    int stepX = std::max(1, srcW / 32);
+    for (int y = 0; y < srcH; y++)
+    {
+        ReadBytes(srcAddr + y * srcStride, rowBuf.data(), srcW * bytesPerPixel);
+        uint8_t* dst = rgba.data() + size_t(y) * size_t(srcW) * 4u;
+        const uint8_t* src = rowBuf.data();
+        bool sampleRow = (y % stepY) == 0;
+        for (int x = 0; x < srcW; x++, src += bytesPerPixel, dst += 4)
+        {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = 255;
+            if (sampleRow && (x % stepX) == 0)
+            {
+                samples++;
+                if (int(dst[0]) + int(dst[1]) + int(dst[2]) > 24)
+                    bright++;
+            }
+        }
+    }
+    if (samples == 0 || bright * 100 < samples * 5)
+        return;
+    SaveThumbRgba = std::move(rgba);
+    SaveThumbWidth = srcW;
+    SaveThumbHeight = srcH;
+    SaveThumbEpoch++;
+}
+
 int ScnVm::Allocate(int bytes)
 {
     int at = TryAllocate(bytes);
@@ -297,9 +434,36 @@ int ScnVm::TryAllocate(int bytes)
     if (bytes < 0 || int64_t(bytes) > int64_t(HighHeapEnd) - HighHeapRegion)
         return 0;
     int size = (std::max(bytes, 4) + 15) & ~15;
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    // Align large blocks (>= 64 KiB) to whole 64 KiB pages so Discard() frees them cleanly back
+    // to Wasm32 heap without staying pinned beside small long-lived allocations.
+    constexpr int kLargeThreshold = 64 * 1024;
+    constexpr int kPageAlign = 1 << 16;
+    bool pageAligned = size >= kLargeThreshold;
+    if (pageAligned)
+        size = (size + (kPageAlign - 1)) & ~(kPageAlign - 1);
+#endif
     // The smallest free range it fits in
     int best = -1, bestSize = 0x7FFFFFFF;
     for (const auto& [start, length] : m_freeRanges)
+    {
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+        if (pageAligned)
+        {
+            int aligned = (start + (kPageAlign - 1)) & ~(kPageAlign - 1);
+            int pad = aligned - start;
+            if (pad < 0 || length < pad + size)
+                continue;
+            if (length < bestSize)
+            {
+                best = start;
+                bestSize = length;
+                if (pad == 0 && length == size)
+                    break;
+            }
+            continue;
+        }
+#endif
         if (length >= size && length < bestSize)
         {
             best = start;
@@ -307,20 +471,52 @@ int ScnVm::TryAllocate(int bytes)
             if (length == size)
                 break;
         }
+    }
     int at;
     if (best >= 0)
     {
         m_freeRanges.erase(best);
-        if (bestSize > size)
-            m_freeRanges[best + size] = bestSize - size;
-        at = best;
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+        if (pageAligned)
+        {
+            int aligned = (best + (kPageAlign - 1)) & ~(kPageAlign - 1);
+            int pad = aligned - best;
+            if (pad > 0)
+                m_freeRanges[best] = pad;
+            int tail = bestSize - pad - size;
+            if (tail > 0)
+                m_freeRanges[aligned + size] = tail;
+            at = aligned;
+        }
+        else
+#endif
+        {
+            if (bestSize > size)
+                m_freeRanges[best + size] = bestSize - size;
+            at = best;
+        }
     }
     // The heap must not grow into the code of the modules; then the high heap, for a large
     // address aware game
-    else if (int64_t(m_heapTop) + size <= CodeRegion)
+    else if ([&]() {
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+        int cand = pageAligned ? ((m_heapTop + (kPageAlign - 1)) & ~(kPageAlign - 1)) : m_heapTop;
+        return int64_t(cand) + size <= CodeRegion;
+#else
+        return int64_t(m_heapTop) + size <= CodeRegion;
+#endif
+    }())
     {
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+        int cand = pageAligned ? ((m_heapTop + (kPageAlign - 1)) & ~(kPageAlign - 1)) : m_heapTop;
+        if (cand > m_heapTop)
+            m_freeRanges[m_heapTop] = cand - m_heapTop;
+        at = cand;
+        m_heapTop = at + size;
+#else
         at = m_heapTop;
         m_heapTop = at + size;
+#endif
     }
     else if (int64_t(uint32_t(m_highTop)) + size <= int64_t(HighHeapEnd) && LargeAddressAware())
     {
@@ -380,7 +576,17 @@ int ScnVm::LowerFreeRange(int address) const
 int ScnVm::AllocateCopy(const uint8_t* data, int length)
 {
     int at = Allocate(length + 1);
-    WriteBytes(at, data, length);
+    if (at != 0 && length > 0)
+    {
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+        if (length >= 4096)
+        {
+            std::memcpy(Bytes(at, length), data, size_t(length));
+            return at;
+        }
+#endif
+        WriteBytes(at, data, length);
+    }
     return at;
 }
 
@@ -464,6 +670,7 @@ bool ScnVm::RunFrame(int maxRounds)
         if ((OldEngine() ? m_taskWaited : FrameShown || m_mousePolledAgain) && !m_textWentOn)
             break;
     }
+    m_memory->ReclaimRetired();
     return !QuitRequested;
 }
 
@@ -533,7 +740,10 @@ int ScnVm::Run(ScnContext& c)
     {
         // No instruction runs now that a decoded instruction taken out could still be
         if (m_runDepth == 1)
+        {
             m_retired.clear();
+            m_memory->ReclaimRetired();
+        }
         int at = c.Pc;
         const auto& ins = Decode(c, at, transient);
         c.Current = at;

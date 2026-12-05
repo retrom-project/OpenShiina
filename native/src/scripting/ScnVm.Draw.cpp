@@ -6,6 +6,10 @@
 #include "scripting/ParallelRows.h"
 
 #include <algorithm>
+#include <cstring>
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
 
 namespace openshiina::scripting {
 
@@ -52,23 +56,57 @@ void BlendRow(const uint8_t* rowA, const uint8_t* rowB, uint8_t* output, int n, 
         for (int i = 0; i < start; i++)
             output[i] = tableA[rowA[i]];
         uint16_t vm = uint16_t(m), vk = uint16_t(k);
-        for (int i = start; i < end; i++)
+        int i = start;
+#if defined(__wasm_simd128__)
+        if (vm <= 256 && vk <= 255)
+        {
+            v128_t vM = wasm_i16x8_splat(int16_t(vm));
+            v128_t vK = wasm_i16x8_splat(int16_t(vk));
+            for (; i + 16 <= end; i += 16)
+            {
+                v128_t a = wasm_v128_load(rowA + i);
+                v128_t lo = wasm_i16x8_add(wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(a), vM), 8), vK);
+                v128_t hi = wasm_i16x8_add(wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(a), vM), 8), vK);
+                wasm_v128_store(output + i, wasm_u8x16_narrow_i16x8(lo, hi));
+            }
+        }
+#endif
+        for (; i < end; i++)
         {
             uint16_t v = uint16_t(uint16_t(uint16_t(rowA[i] * vm) >> 8) + vk);
             output[i] = uint8_t(std::min<uint16_t>(v, 255));
         }
-        for (int i = end; i < n; i++)
-            output[i] = tableA[rowA[i]];
+        for (int j = end; j < n; j++)
+            output[j] = tableA[rowA[j]];
         return;
     }
     uint16_t wa = uint16_t(m), wb = uint16_t(256 - m);
     for (int i = 0; i < start; i++)
         output[i] = uint8_t(tableA[rowA[i]] + tableB[rowB[i]]);
     // (A * m + B * (256 - m)) >> 8 in 16-bit lanes (the products and their sum wrap)
-    for (int i = start; i < end; i++)
+    int i = start;
+#if defined(__wasm_simd128__)
+    {
+        v128_t vWa = wasm_i16x8_splat(int16_t(wa));
+        v128_t vWb = wasm_i16x8_splat(int16_t(wb));
+        for (; i + 16 <= end; i += 16)
+        {
+            v128_t a = wasm_v128_load(rowA + i);
+            v128_t b = wasm_v128_load(rowB + i);
+            v128_t lo = wasm_u16x8_shr(
+                wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(a), vWa),
+                               wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(b), vWb)), 8);
+            v128_t hi = wasm_u16x8_shr(
+                wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(a), vWa),
+                               wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(b), vWb)), 8);
+            wasm_v128_store(output + i, wasm_u8x16_narrow_i16x8(lo, hi));
+        }
+    }
+#endif
+    for (; i < end; i++)
         output[i] = uint8_t(uint16_t(uint16_t(rowA[i] * wa) + uint16_t(rowB[i] * wb)) >> 8);
-    for (int i = end; i < n; i++)
-        output[i] = uint8_t(tableA[rowA[i]] + tableB[rowB[i]]);
+    for (int j = end; j < n; j++)
+        output[j] = uint8_t(tableA[rowA[j]] + tableB[rowB[j]]);
 }
 
 } // namespace
@@ -101,6 +139,7 @@ void ScnVm::BlendRows(int dst, int source, int source2, int a, int b, int width,
     // read whole before it is written, as the x86 code reads ahead
     auto shifted = [&](int from) { return from != dst && std::abs(int64_t(from) - dst) < rowBytes; };
     bool copyA = shifted(source), copyB = !level && shifted(source2);
+    EnsureRows(dst, pitch, height, rowBytes);
     auto rows = [&](int from, int to) {
         openshiina::Bytes bufferA(copyA ? size_t(rowBytes) : 0), bufferB(copyB ? size_t(rowBytes) : 0);
         for (int y = from; y < to; y++)
@@ -113,7 +152,7 @@ void ScnVm::BlendRows(int dst, int source, int source2, int a, int b, int width,
                 rowA = bufferA.data();
             }
             else
-                rowA = Bytes(source + y * pitch, rowBytes);
+                rowA = ReadView(source + y * pitch, rowBytes, bufferA);
             const uint8_t* rowB = nullptr;
             if (!level)
             {
@@ -123,7 +162,7 @@ void ScnVm::BlendRows(int dst, int source, int source2, int a, int b, int width,
                     rowB = bufferB.data();
                 }
                 else
-                    rowB = Bytes(source2 + y * pitch, rowBytes);
+                    rowB = ReadView(source2 + y * pitch, rowBytes, bufferB);
             }
             BlendRow(rowA, rowB, Bytes(at, rowBytes), rowBytes, at, tableA, tableB, m, k, level);
         }
@@ -165,7 +204,156 @@ void ScnVm::RuleBlend(int dst, int a, int b, int rule, int pixels, int t)
     int value = t & 0x3FFFFFFF;
     int16_t threshold = int16_t(0x100 - value);
     auto part = [&](int count, const uint8_t* ra, const uint8_t* sa, const uint8_t* sb, uint8_t* out) {
-        for (int i = 0; i < count; i++)
+        int i = 0;
+#if defined(__wasm_simd128__)
+        if (hard)
+        {
+            if (threshold < 0)
+            {
+                if (out != sa)
+                    std::memcpy(out, sa, size_t(count));
+                return;
+            }
+            if (threshold >= 255)
+            {
+                if (b != 0)
+                {
+                    if (out != sb)
+                        std::memcpy(out, sb, size_t(count));
+                }
+                else
+                    std::memset(out, 0, size_t(count));
+                return;
+            }
+            const v128_t kFF = wasm_i8x16_const_splat(int8_t(0xFF));
+            const v128_t kZero = wasm_i8x16_const_splat(0);
+            const v128_t vThresh = wasm_i8x16_splat(int8_t(uint8_t(threshold)));
+            if (b != 0)
+            {
+                if (invert)
+                {
+                    for (; i + 16 <= count; i += 16)
+                    {
+                        v128_t mask = wasm_u8x16_gt(wasm_v128_xor(wasm_v128_load(ra + i), kFF), vThresh);
+                        wasm_v128_store(out + i, wasm_v128_bitselect(wasm_v128_load(sa + i), wasm_v128_load(sb + i), mask));
+                    }
+                }
+                else
+                {
+                    for (; i + 16 <= count; i += 16)
+                    {
+                        v128_t mask = wasm_u8x16_gt(wasm_v128_load(ra + i), vThresh);
+                        wasm_v128_store(out + i, wasm_v128_bitselect(wasm_v128_load(sa + i), wasm_v128_load(sb + i), mask));
+                    }
+                }
+            }
+            else
+            {
+                if (invert)
+                {
+                    for (; i + 16 <= count; i += 16)
+                    {
+                        v128_t mask = wasm_u8x16_gt(wasm_v128_xor(wasm_v128_load(ra + i), kFF), vThresh);
+                        wasm_v128_store(out + i, wasm_v128_and(wasm_v128_load(sa + i), mask));
+                    }
+                }
+                else
+                {
+                    for (; i + 16 <= count; i += 16)
+                    {
+                        v128_t mask = wasm_u8x16_gt(wasm_v128_load(ra + i), vThresh);
+                        wasm_v128_store(out + i, wasm_v128_and(wasm_v128_load(sa + i), mask));
+                    }
+                }
+                (void)kZero;
+            }
+        }
+        else if (value == 0)
+        {
+            // k == 0 for every byte
+            if (b != 0)
+            {
+                if (out != sb)
+                    std::memcpy(out, sb, size_t(count));
+            }
+            else
+                std::memset(out, 0, size_t(count));
+            return;
+        }
+        else if (value >= 510)
+        {
+            // k == 255 for every byte
+            const v128_t k255 = wasm_i16x8_const_splat(255);
+            if (b != 0)
+            {
+                for (; i + 16 <= count; i += 16)
+                {
+                    v128_t va = wasm_v128_load(sa + i);
+                    v128_t vb = wasm_v128_load(sb + i);
+                    v128_t lo = wasm_u16x8_shr(
+                        wasm_u16x8_add_sat(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(va), k255), wasm_u16x8_extend_low_u8x16(vb)), 8);
+                    v128_t hi = wasm_u16x8_shr(
+                        wasm_u16x8_add_sat(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(va), k255), wasm_u16x8_extend_high_u8x16(vb)), 8);
+                    wasm_v128_store(out + i, wasm_u8x16_narrow_i16x8(lo, hi));
+                }
+            }
+            else
+            {
+                for (; i + 16 <= count; i += 16)
+                {
+                    v128_t va = wasm_v128_load(sa + i);
+                    v128_t lo = wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(va), k255), 8);
+                    v128_t hi = wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(va), k255), 8);
+                    wasm_v128_store(out + i, wasm_u8x16_narrow_i16x8(lo, hi));
+                }
+            }
+        }
+        else
+        {
+            // Soft rule blend: 1 <= value <= 509, k = clamp(r + value - 255, 0, 255)
+            const v128_t kFF = wasm_i8x16_const_splat(int8_t(0xFF));
+            const v128_t kZero = wasm_i16x8_const_splat(0);
+            const v128_t k255 = wasm_i16x8_const_splat(255);
+            const v128_t k256 = wasm_i16x8_const_splat(256);
+            const v128_t vBias = wasm_i16x8_splat(int16_t(value - 255));
+            if (b != 0)
+            {
+                for (; i + 16 <= count; i += 16)
+                {
+                    v128_t vr = wasm_v128_load(ra + i);
+                    if (invert)
+                        vr = wasm_v128_xor(vr, kFF);
+                    v128_t kLo = wasm_i16x8_min(k255, wasm_i16x8_max(kZero, wasm_i16x8_add(wasm_u16x8_extend_low_u8x16(vr), vBias)));
+                    v128_t kHi = wasm_i16x8_min(k255, wasm_i16x8_max(kZero, wasm_i16x8_add(wasm_u16x8_extend_high_u8x16(vr), vBias)));
+                    v128_t va = wasm_v128_load(sa + i);
+                    v128_t vb = wasm_v128_load(sb + i);
+                    v128_t pALo = wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(va), kLo);
+                    v128_t pBLo = wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(vb), wasm_i16x8_sub(k256, kLo));
+                    v128_t lo = wasm_u16x8_shr(wasm_u16x8_add_sat(pALo, pBLo), 8);
+                    v128_t pAHi = wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(va), kHi);
+                    v128_t pBHi = wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(vb), wasm_i16x8_sub(k256, kHi));
+                    v128_t hi = wasm_u16x8_shr(wasm_u16x8_add_sat(pAHi, pBHi), 8);
+                    wasm_v128_store(out + i, wasm_u8x16_narrow_i16x8(lo, hi));
+                }
+            }
+            else
+            {
+                for (; i + 16 <= count; i += 16)
+                {
+                    v128_t vr = wasm_v128_load(ra + i);
+                    if (invert)
+                        vr = wasm_v128_xor(vr, kFF);
+                    v128_t kLo = wasm_i16x8_min(k255, wasm_i16x8_max(kZero, wasm_i16x8_add(wasm_u16x8_extend_low_u8x16(vr), vBias)));
+                    v128_t kHi = wasm_i16x8_min(k255, wasm_i16x8_max(kZero, wasm_i16x8_add(wasm_u16x8_extend_high_u8x16(vr), vBias)));
+                    v128_t va = wasm_v128_load(sa + i);
+                    v128_t lo = wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(va), kLo), 8);
+                    v128_t hi = wasm_u16x8_shr(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(va), kHi), 8);
+                    wasm_v128_store(out + i, wasm_u8x16_narrow_i16x8(lo, hi));
+                }
+            }
+        }
+#endif
+        for (; i < count; i++)
         {
             int r = invert ? ra[i] ^ 0xFF : ra[i];
             if (hard)
@@ -189,10 +377,16 @@ void ScnVm::RuleBlend(int dst, int a, int b, int rule, int pixels, int t)
         && (b == 0 || IsContiguous(b, bytes)))
     {
         // in place (a byte is read before it is written)
+        EnsureRows(dst, bytes, 1, bytes);
         constexpr int Chunk = 1 << 16;
         ParallelRows::For((bytes + Chunk - 1) / Chunk, bytes / 4, [&](int first, int last) {
             int from = first * Chunk, count = std::min(last * Chunk, bytes) - from;
-            part(count, Bytes(rule + from, count), Bytes(a + from, count), b != 0 ? Bytes(b + from, count) : nullptr, Bytes(dst + from, count));
+            openshiina::Bytes spareRule, spareA, spareB;
+            const uint8_t* pRule = ReadView(rule + from, count, spareRule);
+            const uint8_t* pA = ReadView(a + from, count, spareA);
+            const uint8_t* pB = b != 0 ? ReadView(b + from, count, spareB) : nullptr;
+            uint8_t* pDst = Bytes(dst + from, count);
+            part(count, pRule, pA, pB, pDst);
         });
         return;
     }

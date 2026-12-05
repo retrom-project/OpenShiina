@@ -17,6 +17,9 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
 
 #include "formats/AsfAudio.h"
 #include "formats/AsfFile.h"
@@ -86,11 +89,40 @@ bool ScnVm::OpenMovieFile(Movie& movie, const std::string& name)
         }
         last = now;
     };
+    MovieSoundStop(movie);
+    movie.StreamAudio.reset();
+    movie.Wave.clear();
+    // Streaming path for loose MPEG-1 PS / raw MPEG-1 video files (bounded <=64 KiB reads, no full-file load).
+    if (auto view = m_host.OpenLooseView(name))
+    {
+        uint8_t head[4] = {};
+        if (view->Read(0, head, 4) == 4 && head[0] == 0 && head[1] == 0 && head[2] == 1 && (head[3] == 0xBA || head[3] == 0xB3))
+        {
+            try
+            {
+                auto pipe = Music() != nullptr ? std::make_shared<StreamingAudioBuffer>() : nullptr;
+                auto onAudio = pipe ? std::function<void(const uint8_t*, size_t)>([pipe](const uint8_t* p, size_t n) { pipe->Push(p, n); }) : nullptr;
+                auto mpeg = std::make_unique<formats::Mpeg1Video>(std::move(view), std::move(onAudio));
+                if (pipe && mpeg->HasAudio())
+                    movie.StreamAudio = std::move(pipe);
+                movie.Video = std::make_unique<formats::MovieAhead>(std::move(mpeg));
+                movie.Width = movie.Video->Width();
+                movie.Height = movie.Video->Height();
+                movie.State = 1;
+                return true;
+            }
+            catch (const InvalidDataError&)
+            {
+                movie.Video.reset();
+                movie.StreamAudio.reset();
+                return false;
+            }
+        }
+    }
     openshiina::Bytes data;
     if (!m_host.ReadLooseFile(name, data) && !ReadScriptFile(name, data))
         return false;
     step("read");
-    MovieSoundStop(movie);
     try
     {
         if (formats::AsfFile::IsAsf(data))
@@ -143,6 +175,8 @@ bool ScnVm::RunMovie(Movie& movie)
     uint32_t now = Clock();
     if (movie.State == 1)
     {
+        if (movie.StreamAudio)
+            movie.StreamAudio->Reset();
         movie.Video->Rewind();
         movie.Decoded = 0;
         movie.Start = now;
@@ -163,7 +197,19 @@ void ScnVm::MovieSoundStart(Movie& movie, int64_t milliseconds)
 {
     MovieSoundStop(movie);
     IScnMusic* music = Music();
-    if (movie.Wave.empty() || music == nullptr)
+    if (music == nullptr)
+        return;
+    if (movie.StreamAudio)
+    {
+        movie.Sound = music->OpenStream(movie.StreamAudio);
+        if (movie.Sound != 0)
+        {
+            music->SetVolume(movie.Sound, MusicVolume(movie.Volume));
+            music->Play(movie.Sound, false);
+        }
+        return;
+    }
+    if (movie.Wave.empty())
         return;
     if (milliseconds <= 0)
         movie.Sound = music->Open(movie.Wave);
@@ -264,6 +310,8 @@ void ScnVm::UpdateMovie(Movie& movie)
         if (movie.Loop != 0)
         {
             movie.LoopCount++;
+            if (movie.StreamAudio)
+                movie.StreamAudio->Reset();
             video.Rewind();
             movie.Decoded = 0;
             movie.Start = now;
@@ -271,6 +319,8 @@ void ScnVm::UpdateMovie(Movie& movie)
         }
         else
         {
+            if (movie.StreamAudio)
+                movie.StreamAudio->MarkEof();
             movie.State = 1;
             MovieSoundStop(movie);
         }
@@ -532,24 +582,37 @@ void ScnVm::SurfaceToPicture(int picture, int frame, int x, int y, int w, int h,
     if (y < 0 || x < 0)
         return;
     int dst = Read32(f + 0x14 + 4 * y) + bytes * x + 8;
-    std::vector<uint8_t> line(size_t(width) * 3);
-    std::vector<uint8_t> wide(bytes == 4 ? size_t(width) * 4 : 0);
+    if (bytes == 3)
+    {
+        EnsureRows(dst, stride, rows, width * 3);
+        for (int row = 0; row < rows; row++, src += pitch, dst += stride)
+            CopyMemory(dst, src, width * 3);
+        return;
+    }
+    EnsureRows(dst, stride, rows, width * 4);
+    openshiina::Bytes srcSpare;
     for (int row = 0; row < rows; row++, src += pitch, dst += stride)
     {
-        if (wide.empty())
+        const uint8_t* sp = ReadView(src, width * 3, srcSpare);
+        uint8_t* dp = Bytes(dst, width * 4);
+        int k = 0;
+#if defined(__wasm_simd128__)
+        const v128_t kFF = wasm_i8x16_const_splat(int8_t(0xFF));
+        // Stop while >= 6 pixels (18 source bytes >= 16-byte load) remain so sp + k*3 + 16 is in bounds.
+        for (; k + 6 <= width; k += 4)
         {
-            CopyMemory(dst, src, width * 3);
-            continue;
+            v128_t v = wasm_v128_load(sp + k * 3);
+            v128_t abgr = wasm_i8x16_shuffle(v, kFF, 16, 0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11);
+            wasm_v128_store(dp + k * 4, abgr);
         }
-        ReadBytes(src, line.data(), int(line.size()));
-        for (int k = 0; k < width; k++)
+#endif
+        for (; k < width; k++)
         {
-            wide[size_t(k) * 4] = 0xFF;
-            wide[size_t(k) * 4 + 1] = line[size_t(k) * 3];
-            wide[size_t(k) * 4 + 2] = line[size_t(k) * 3 + 1];
-            wide[size_t(k) * 4 + 3] = line[size_t(k) * 3 + 2];
+            dp[size_t(k) * 4] = 0xFF;
+            dp[size_t(k) * 4 + 1] = sp[size_t(k) * 3];
+            dp[size_t(k) * 4 + 2] = sp[size_t(k) * 3 + 1];
+            dp[size_t(k) * 4 + 3] = sp[size_t(k) * 3 + 2];
         }
-        WriteBytes(dst, wide.data(), int(wide.size()));
     }
 }
 

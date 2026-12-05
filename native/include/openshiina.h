@@ -90,6 +90,12 @@ typedef struct os_callbacks
      * max_count 32-byte null-terminated Shift-JIS face names written into buffer; returns the
      * total number of faces (called again with room when it was more). May be null. */
     int32_t (*font_faces)(void* user, uint8_t* buffer, int32_t max_count);
+    /* Optional op_0960 edit box prompt: initial_text in UTF-8; writes accepted UTF-8 into out_buffer
+     * (out_size bytes max, NUL-terminated) and returns 1 if accepted, 0 to keep initial_text. May be null. */
+    int32_t (*edit_box)(void* user, const char* initial_text, int32_t x, int32_t y, int32_t w, int32_t h,
+                        char* out_buffer, int32_t out_size);
+    /* Optional save mutation hook: kind 1 = write, 2 = delete, 3 = move/rename. May be null. */
+    void (*on_save_write)(void* user, const char* name, int32_t kind, int32_t byte_size);
 } os_callbacks;
 
 /* A rectangle of the game's picture, left and top included, right and bottom not (empty when
@@ -156,6 +162,13 @@ OS_API int32_t os_set(os_engine* engine, const char* setting, const char* value)
  * zero); returns the text's length in bytes, so a call with size 0 asks how much room it needs;
  * -1 for a name it does not know. */
 OS_API int32_t os_report(os_engine* engine, const char* what, char* buffer, int32_t size);
+
+/* Monotonic counter incremented when live gameplay dialogue is displayed or restored (0083/00A0/00A1). */
+OS_API int32_t os_gameplay_epoch(os_engine* engine);
+
+/* Full-resolution RGBA frame latched when the engine generically captures a save thumbnail;
+ * returns null if none has been captured yet. Valid until the next os_frame or os_destroy. */
+OS_API const uint8_t* os_save_thumbnail(os_engine* engine, int32_t* width, int32_t* height, int32_t* epoch);
 
 #ifdef __cplusplus
 }

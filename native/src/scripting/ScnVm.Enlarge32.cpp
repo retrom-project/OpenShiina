@@ -28,6 +28,9 @@
 #include "scripting/Simd.h"
 #include "scripting/ScaleDivider.h"
 #include "scripting/X86Ops.h"
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
 
 namespace openshiina::scripting {
 
@@ -284,29 +287,32 @@ struct Enlarge32Columns
 {
     std::vector<uint32_t> First, Second;
     std::vector<uint16_t> W0, W1;
+    std::vector<int> FullCopyRun;
     bool Valid = false;
+    bool HasLongFullRun = false;
 };
 
 constexpr int Enlarge32Pad = 8;
 
-Enlarge32Columns MakeColumns(const Enlarge32Table& t, bool two, int outPixels, int sourcePixels)
+void MakeColumnsInto(const Enlarge32Table& t, bool two, int outPixels, int sourcePixels, Enlarge32Columns& c, std::vector<Enlarge32Step>& steps)
 {
-    std::vector<Enlarge32Step> steps;
+    c.Valid = false;
+    c.HasLongFullRun = false;
     Enlarge32Steps(t, two, steps);
-    Enlarge32Columns c;
     if (int(steps.size()) != outPixels)
-        return c;
+        return;
     size_t padded = size_t((outPixels + Enlarge32Pad - 1) / Enlarge32Pad * Enlarge32Pad);
     c.First.assign(padded, 0);
     c.Second.assign(padded, 0);
     c.W0.assign(padded * 4, 0);
     c.W1.assign(padded * 4, 0);
+    c.FullCopyRun.assign(steps.size(), 0);
     for (size_t o = 0; o < steps.size(); o++)
     {
         const auto& s = steps[o];
         int second = s.What == Enlarge32Step::Mixed ? s.Next : s.Cur;
         if (s.Cur < 0 || s.Cur >= sourcePixels || second < 0 || second >= sourcePixels)
-            return {};
+            return;
         c.First[o] = uint32_t(s.Cur);
         c.Second[o] = uint32_t(second);
         uint64_t w0 = s.What == Enlarge32Step::Full ? 0x0100'0100'0100'0100ull : s.W0;
@@ -317,8 +323,18 @@ Enlarge32Columns MakeColumns(const Enlarge32Table& t, bool two, int outPixels, i
             c.W1[o * 4 + size_t(k)] = uint16_t(w1 >> (16 * k));
         }
     }
+    for (int o = int(steps.size()) - 1; o >= 0; o--)
+    {
+        if (steps[size_t(o)].What == Enlarge32Step::Full)
+        {
+            bool cont = (o + 1 < int(steps.size())) && c.FullCopyRun[size_t(o + 1)] > 0 && c.First[size_t(o + 1)] == c.First[size_t(o)] + 1;
+            int run = cont ? c.FullCopyRun[size_t(o + 1)] + 1 : 1;
+            c.FullCopyRun[size_t(o)] = run;
+            if (run >= 8)
+                c.HasLongFullRun = true;
+        }
+    }
     c.Valid = true;
-    return c;
 }
 
 #ifdef OPENSHIINA_VECTORS
@@ -380,6 +396,194 @@ template <int L>
 #endif
 #endif
 
+#if defined(__wasm_simd128__)
+static void Enlarge32RowWasmSimd(const Enlarge32Columns& c, const uint8_t* upper, const uint8_t* lower, bool two, bool weighted, uint64_t wUpper,
+                                 uint64_t wLower, uint64_t rowWeight, uint64_t* p64, int sourcePixels, uint8_t* output, int outPixels)
+{
+    const uint32_t* fPtr = c.First.data();
+    const uint32_t* sPtr = c.Second.data();
+    const uint16_t* w0Ptr = c.W0.data();
+    const uint16_t* w1Ptr = c.W1.data();
+    const int* fullRun = c.FullCopyRun.data();
+    // Fast direct WholeSingle path (no vertical blend, no row weight): skip unpacking the whole
+    // source row into p64 and memcpy contiguous FullCopyRun spans straight from upper -> output!
+    if (!two && !weighted)
+    {
+        for (int o = 0; o < outPixels;)
+        {
+            int run = fullRun[o];
+            if (run > 0)
+            {
+                std::memcpy(output + o * 4, upper + fPtr[o] * 4, size_t(run) * 4);
+                o += run;
+                continue;
+            }
+            v128_t a = wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(upper + fPtr[o] * 4));
+            v128_t b = wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(upper + sPtr[o] * 4));
+            v128_t w0 = wasm_v128_load64_zero(w0Ptr + o * 4);
+            v128_t w1 = wasm_v128_load64_zero(w1Ptr + o * 4);
+            v128_t v = wasm_u16x8_shr(wasm_i16x8_add(wasm_i16x8_mul(w0, a), wasm_i16x8_mul(w1, b)), 8);
+            wasm_v128_store32_lane(output + o * 4, wasm_u8x16_narrow_i16x8(v, v), 0);
+            o++;
+        }
+        return;
+    }
+    int x = 0;
+    if (two)
+    {
+        v128_t vWu = wasm_i64x2_splat(int64_t(wUpper));
+        v128_t vWl = wasm_i64x2_splat(int64_t(wLower));
+        for (; x + 4 <= sourcePixels; x += 4)
+        {
+            v128_t u = wasm_v128_load(upper + x * 4);
+            v128_t l = wasm_v128_load(lower + x * 4);
+            v128_t lo = wasm_u16x8_shr(
+                wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(u), vWu), wasm_i16x8_mul(wasm_u16x8_extend_low_u8x16(l), vWl)), 8);
+            v128_t hi = wasm_u16x8_shr(
+                wasm_i16x8_add(wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(u), vWu), wasm_i16x8_mul(wasm_u16x8_extend_high_u8x16(l), vWl)), 8);
+            wasm_v128_store(p64 + x, lo);
+            wasm_v128_store(p64 + x + 2, hi);
+        }
+        for (; x < sourcePixels; x++)
+        {
+            v128_t u = wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(upper + x * 4));
+            v128_t l = wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(lower + x * 4));
+            v128_t m = wasm_u16x8_shr(wasm_i16x8_add(wasm_i16x8_mul(u, vWu), wasm_i16x8_mul(l, vWl)), 8);
+            wasm_v128_store64_lane(p64 + x, m, 0);
+        }
+    }
+    else
+    {
+        for (; x + 4 <= sourcePixels; x += 4)
+        {
+            v128_t u = wasm_v128_load(upper + x * 4);
+            wasm_v128_store(p64 + x, wasm_u16x8_extend_low_u8x16(u));
+            wasm_v128_store(p64 + x + 2, wasm_u16x8_extend_high_u8x16(u));
+        }
+        for (; x < sourcePixels; x++)
+        {
+            v128_t u = wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(upper + x * 4));
+            wasm_v128_store64_lane(p64 + x, u, 0);
+        }
+    }
+
+    const v128_t vRw = wasm_i64x2_splat(int64_t(rowWeight));
+    if (!weighted)
+    {
+        int o = 0;
+        if (!c.HasLongFullRun)
+        {
+            // Branchless 4-pixel-at-a-time Wasm SIMD128 pass: handles 100% of zoom rows (Full + Mixed).
+            // Since W1==0 on Full columns and sPtr[o]==fPtr[o]+1 on Mixed columns, b = p64[fPtr[o]+1]
+            // is always exact; contiguous 4-pixel runs (fPtr[o+3]==fPtr[o]+3) use 3 vector loads!
+            for (; o + 4 <= outPixels; o += 4)
+            {
+                uint32_t p0 = fPtr[o], p1 = fPtr[o + 1], p2 = fPtr[o + 2], p3 = fPtr[o + 3];
+                v128_t a01, b01, a23, b23;
+                if (p1 == p0 + 1 && p2 == p0 + 2 && p3 == p0 + 3)
+                {
+                    a01 = wasm_v128_load(p64 + p0);
+                    a23 = wasm_v128_load(p64 + p0 + 2);
+                    v128_t v45 = wasm_v128_load(p64 + p0 + 4);
+                    b01 = wasm_i64x2_shuffle(a01, a23, 1, 2);
+                    b23 = wasm_i64x2_shuffle(a23, v45, 1, 2);
+                }
+                else
+                {
+                    a01 = wasm_i64x2_make(int64_t(p64[p0]), int64_t(p64[p1]));
+                    b01 = wasm_i64x2_make(int64_t(p64[p0 + 1]), int64_t(p64[p1 + 1]));
+                    a23 = wasm_i64x2_make(int64_t(p64[p2]), int64_t(p64[p3]));
+                    b23 = wasm_i64x2_make(int64_t(p64[p2 + 1]), int64_t(p64[p3 + 1]));
+                }
+                v128_t v01 = wasm_u16x8_shr(
+                    wasm_i16x8_add(wasm_i16x8_mul(wasm_v128_load(w0Ptr + o * 4), a01), wasm_i16x8_mul(wasm_v128_load(w1Ptr + o * 4), b01)), 8);
+                v128_t v23 = wasm_u16x8_shr(
+                    wasm_i16x8_add(wasm_i16x8_mul(wasm_v128_load(w0Ptr + (o + 2) * 4), a23), wasm_i16x8_mul(wasm_v128_load(w1Ptr + (o + 2) * 4), b23)),
+                    8);
+
+                wasm_v128_store(output + o * 4, wasm_u8x16_narrow_i16x8(v01, v23));
+            }
+        }
+        else
+        {
+            while (o < outPixels)
+            {
+                int run = fullRun[o];
+                if (run >= 8)
+                {
+                    int end = o + run;
+                    int f = int(fPtr[o]);
+                    for (; o + 4 <= end; o += 4, f += 4)
+                        wasm_v128_store(output + o * 4, wasm_u8x16_narrow_i16x8(wasm_v128_load(p64 + f), wasm_v128_load(p64 + f + 2)));
+                    for (; o < end; o++, f++)
+                    {
+                        v128_t v = wasm_v128_load64_zero(p64 + f);
+                        wasm_v128_store32_lane(output + o * 4, wasm_u8x16_narrow_i16x8(v, v), 0);
+                    }
+                    continue;
+                }
+                if (o + 4 <= outPixels)
+                {
+                    uint32_t p0 = fPtr[o], p1 = fPtr[o + 1], p2 = fPtr[o + 2], p3 = fPtr[o + 3];
+                    v128_t a01 = wasm_i64x2_make(int64_t(p64[p0]), int64_t(p64[p1]));
+                    v128_t b01 = wasm_i64x2_make(int64_t(p64[p0 + 1]), int64_t(p64[p1 + 1]));
+                    v128_t v01 = wasm_u16x8_shr(
+                        wasm_i16x8_add(wasm_i16x8_mul(wasm_v128_load(w0Ptr + o * 4), a01), wasm_i16x8_mul(wasm_v128_load(w1Ptr + o * 4), b01)), 8);
+
+                    v128_t a23 = wasm_i64x2_make(int64_t(p64[p2]), int64_t(p64[p3]));
+                    v128_t b23 = wasm_i64x2_make(int64_t(p64[p2 + 1]), int64_t(p64[p3 + 1]));
+                    v128_t v23 = wasm_u16x8_shr(wasm_i16x8_add(wasm_i16x8_mul(wasm_v128_load(w0Ptr + (o + 2) * 4), a23),
+                                                               wasm_i16x8_mul(wasm_v128_load(w1Ptr + (o + 2) * 4), b23)),
+                                                8);
+
+                    wasm_v128_store(output + o * 4, wasm_u8x16_narrow_i16x8(v01, v23));
+                    o += 4;
+                    continue;
+                }
+                break;
+            }
+        }
+        for (; o < outPixels; o++)
+        {
+            v128_t a = wasm_v128_load64_zero(p64 + fPtr[o]);
+            v128_t b = wasm_v128_load64_zero(p64 + sPtr[o]);
+            v128_t w0 = wasm_v128_load64_zero(w0Ptr + o * 4);
+            v128_t w1 = wasm_v128_load64_zero(w1Ptr + o * 4);
+            v128_t v = wasm_u16x8_shr(wasm_i16x8_add(wasm_i16x8_mul(w0, a), wasm_i16x8_mul(w1, b)), 8);
+            wasm_v128_store32_lane(output + o * 4, wasm_u8x16_narrow_i16x8(v, v), 0);
+        }
+        return;
+    }
+    int o = 0;
+    for (; o + 4 <= outPixels; o += 4)
+    {
+        v128_t a01 = wasm_i64x2_make(int64_t(p64[fPtr[o]]), int64_t(p64[fPtr[o + 1]]));
+        v128_t b01 = wasm_i64x2_make(int64_t(p64[sPtr[o]]), int64_t(p64[sPtr[o + 1]]));
+        v128_t v01 = wasm_u16x8_shr(
+            wasm_i16x8_add(wasm_i16x8_mul(wasm_v128_load(w0Ptr + o * 4), a01), wasm_i16x8_mul(wasm_v128_load(w1Ptr + o * 4), b01)), 8);
+
+        v128_t a23 = wasm_i64x2_make(int64_t(p64[fPtr[o + 2]]), int64_t(p64[fPtr[o + 3]]));
+        v128_t b23 = wasm_i64x2_make(int64_t(p64[sPtr[o + 2]]), int64_t(p64[sPtr[o + 3]]));
+        v128_t v23 = wasm_u16x8_shr(
+            wasm_i16x8_add(wasm_i16x8_mul(wasm_v128_load(w0Ptr + (o + 2) * 4), a23), wasm_i16x8_mul(wasm_v128_load(w1Ptr + (o + 2) * 4), b23)), 8);
+
+        v01 = wasm_u16x8_shr(wasm_i16x8_mul(v01, vRw), 8);
+        v23 = wasm_u16x8_shr(wasm_i16x8_mul(v23, vRw), 8);
+        wasm_v128_store(output + o * 4, wasm_u8x16_narrow_i16x8(v01, v23));
+    }
+    for (; o < outPixels; o++)
+    {
+        v128_t a = wasm_v128_load64_zero(p64 + fPtr[o]);
+        v128_t b = wasm_v128_load64_zero(p64 + sPtr[o]);
+        v128_t w0 = wasm_v128_load64_zero(w0Ptr + o * 4);
+        v128_t w1 = wasm_v128_load64_zero(w1Ptr + o * 4);
+        v128_t v = wasm_u16x8_shr(wasm_i16x8_add(wasm_i16x8_mul(w0, a), wasm_i16x8_mul(w1, b)), 8);
+        v = wasm_u16x8_shr(wasm_i16x8_mul(v, vRw), 8);
+        wasm_v128_store32_lane(output + o * 4, wasm_u8x16_narrow_i16x8(v, v), 0);
+    }
+}
+#endif
+
 /// A destination row by the vectors; false where they cannot (no vectors, or columns they do not take).
 bool Enlarge32RowFast(Simd::Level level, const Enlarge32Columns& c, const Enlarge32RowWork& row, const uint32_t* upper, const uint32_t* lower,
                       uint16_t* p, int sourcePixels, uint32_t* output, int outPixels)
@@ -395,13 +599,29 @@ bool Enlarge32RowFast(Simd::Level level, const Enlarge32Columns& c, const Enlarg
         return true;
     }
 #endif
-#ifdef OPENSHIINA_VECTORS
+#if defined(__wasm_simd128__)
+    Enlarge32RowWasmSimd(c, reinterpret_cast<const uint8_t*>(upper), reinterpret_cast<const uint8_t*>(lower), two, weighted, row.Upper, row.Lower,
+                         row.Weight, reinterpret_cast<uint64_t*>(p), sourcePixels, reinterpret_cast<uint8_t*>(output), outPixels);
+    return true;
+#elif defined(OPENSHIINA_VECTORS)
     Enlarge32RowVectors<16>(c, upper, lower, two, weighted, row.Upper, row.Lower, row.Weight, p, sourcePixels, output, outPixels);
     return true;
 #else
     return false;
 #endif
 }
+
+struct Enlarge32Scratch
+{
+    Enlarge32Table Table;
+    std::vector<Enlarge32RowWork> Rows;
+    std::vector<Enlarge32Step> Steps;
+    Enlarge32Columns ColumnsOne, ColumnsTwo;
+};
+
+thread_local Enlarge32Scratch t_enlargeScratch;
+thread_local std::vector<uint64_t> t_enlargeLanes;
+thread_local openshiina::Bytes t_enlargeSpare0, t_enlargeSpare1;
 } // namespace
 
 bool ScnVm::Enlarge32(int dst, int dstPitch, int dl, int dt, int dr, int db, int src, int srcPitch, int sl, int st, int sr, int sb)
@@ -411,6 +631,50 @@ bool ScnVm::Enlarge32(int dst, int dstPitch, int dl, int dt, int dr, int db, int
         return true;
     if (dW < 0 || dH < 0 || sW < 0 || sH < 0 || dl < 0 || dt < 0 || sl < 0 || st < 0)
         return false;
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    static constexpr int kEnlargeWatchSlots[3][2] = {{6, 7}, {8, 9}, {10, 11}};
+    for (int k = 0; k < 3; k++)
+    {
+        auto& m = m_enlarge32Memo[k];
+        if (!m.Has || !m_memory->IsWatchValid(kEnlargeWatchSlots[k][0]))
+            continue;
+        if (m.Src == src && m.SrcPitch == srcPitch && m.Sl == sl && m.St == st && m.Sr == sr && m.Sb == sb
+            && (m.Dr - m.Dl) == dW && (m.Db - m.Dt) == dH
+            && (m.Dl & 15) == (dl & 15) && (m.Dt & 15) == (dt & 15) && (m.Dr & 15) == (dr & 15) && (m.Db & 15) == (db & 15))
+        {
+            if (m_memory->IsWatchValid(kEnlargeWatchSlots[k][1]) && m.Dst == dst && m.DstPitch == dstPitch && m.Dl == dl && m.Dt == dt)
+                return true;
+            if (!m.Output.empty() && m.OutRows > 0 && m.OutRowBytes > 0 && dstPitch > 0)
+            {
+                int dstStart = dst + (dt >> 4) * dstPitch + (dl >> 4) * 4;
+                int64_t totalDst = int64_t(m.OutRows - 1) * dstPitch + m.OutRowBytes;
+                uint64_t dStart = uint32_t(dstStart), dEnd = dStart + uint64_t(totalDst);
+                if (totalDst > 0 && dEnd <= uint64_t(ScnAddressSpace::Size))
+                {
+                    EnsureRows(dstStart, dstPitch, m.OutRows, m.OutRowBytes);
+                    if (uint8_t* base = m_memory->TryBlockMutable(uint32_t(dstStart), totalDst))
+                    {
+                        for (int r = 0; r < m.OutRows; r++)
+                            std::memcpy(base + int64_t(r) * dstPitch, m.Output.data() + size_t(r) * size_t(m.OutRowBytes), size_t(m.OutRowBytes));
+                    }
+                    else
+                    {
+                        for (int r = 0; r < m.OutRows; r++)
+                            WriteBytes(dstStart + r * dstPitch, m.Output.data() + size_t(r) * size_t(m.OutRowBytes), m.OutRowBytes);
+                    }
+                    m_memory->SetWatch(kEnlargeWatchSlots[k][1], dStart, dEnd);
+                    m.Dst = dst;
+                    m.DstPitch = dstPitch;
+                    m.Dl = dl;
+                    m.Dt = dt;
+                    m.Dr = dr;
+                    m.Db = db;
+                    return true;
+                }
+            }
+        }
+    }
+#endif
     int wholeColumns = (dr >> 4) - ((dl + 15) >> 4), wholeRows = (db >> 4) - ((dt + 15) >> 4);
     if (wholeColumns <= 0 || wholeRows <= 0 || wholeColumns > 0x10000 || wholeRows > 0x10000)
         return false;
@@ -418,9 +682,15 @@ bool ScnVm::Enlarge32(int dst, int dstPitch, int dl, int dt, int dr, int db, int
     int start = int(uint32_t((16 - (sl & 15)) * dW) >> 4);
     bool hasLeft = (left & 15) != 0, hasRight = (right & 15) != 0;
 
-    // The column table, made as the x86 code makes it
+    // The column table, made as the x86 code makes it (reusing scratch vectors to avoid per-call malloc churn)
     ScaleDivider columns(uint32_t(sW), 257);
-    Enlarge32Table table{};
+    auto& scratch = t_enlargeScratch;
+    Enlarge32Table& table = scratch.Table;
+    table.Left.reset();
+    table.LeftTwo = false;
+    table.Middle.clear();
+    table.Right.reset();
+    table.RightTwo = false;
     table.Start = start;
     table.DW = dW;
     table.SW = sW;
@@ -475,7 +745,8 @@ bool ScnVm::Enlarge32(int dst, int dstPitch, int dl, int dt, int dr, int db, int
 
     // The rows, made as the x86 code goes down the picture
     ScaleDivider rowsDivider(uint32_t(sH), 257);
-    std::vector<Enlarge32RowWork> rows;
+    auto& rows = scratch.Rows;
+    rows.clear();
     int srcRow = src + (st >> 4) * srcPitch + (sl >> 4) * 4;
     int dstRow = dst + (dt >> 4) * dstPitch + (dl >> 4) * 4;
     int acc = int(uint32_t((16 - (st & 15)) * dH) >> 4);
@@ -543,22 +814,73 @@ bool ScnVm::Enlarge32(int dst, int dstPitch, int dl, int dt, int dr, int db, int
     // The vectors' columns for each kind of row (else the walk); OPENSHIINA_VERIFY_VECTORS=1 runs the
     // walk too and tells when they differ (the walk's bytes kept)
     auto level = Simd::Best();
-    Enlarge32Columns columnsOne, columnsTwo;
+    auto& columnsOne = scratch.ColumnsOne;
+    auto& columnsTwo = scratch.ColumnsTwo;
+    bool distinctColumnsTwo = table.Left && !table.LeftTwo;
+    columnsOne.Valid = false;
+    columnsTwo.Valid = false;
     if (level != Simd::Level::Plain)
     {
-        columnsOne = MakeColumns(table, false, outPixels, sourcePixels);
-        columnsTwo = MakeColumns(table, true, outPixels, sourcePixels);
+        MakeColumnsInto(table, false, outPixels, sourcePixels, columnsOne, scratch.Steps);
+        if (distinctColumnsTwo)
+            MakeColumnsInto(table, true, outPixels, sourcePixels, columnsTwo, scratch.Steps);
     }
+    const Enlarge32Columns& colsTwoRef = distinctColumnsTwo ? columnsTwo : columnsOne;
     static const bool verify = [] {
         const char* v = std::getenv("OPENSHIINA_VERIFY_VECTORS");
         return v && std::string(v) == "1";
     }();
     int padSource = (sourcePixels + Enlarge32Pad - 1) / Enlarge32Pad * Enlarge32Pad;
     int padOut = (outPixels + Enlarge32Pad - 1) / Enlarge32Pad * Enlarge32Pad;
+    // The rows on all cores where no row reads what another writes
+    int64_t srcFrom = 0, srcTo = 0, dstFrom = 0, dstTo = 0;
+    if (!rows.empty())
+    {
+        auto [minS, maxS] = std::minmax_element(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.Source < b.Source; });
+        auto [minT, maxT] = std::minmax_element(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.Target < b.Target; });
+        srcFrom = minS->Source;
+        srcTo = maxS->Source + int64_t(srcPitch) + sourcePixels * int64_t(4);
+        dstFrom = minT->Target;
+        dstTo = maxT->Target + outPixels * int64_t(4);
+    }
+    bool apart = srcTo <= dstFrom || dstTo <= srcFrom;
     auto runRows = [&](int from, int to) {
+#if defined(__wasm_simd128__)
+        if (!verify && apart && level != Simd::Level::Plain && columnsOne.Valid && colsTwoRef.Valid)
+        {
+            if (t_enlargeLanes.size() < size_t(padSource) + 4)
+                t_enlargeLanes.resize(size_t(padSource) + 4);
+            uint64_t* p64 = t_enlargeLanes.data();
+            const int srcRowBytes = sourcePixels * 4;
+            const int outRowBytes = outPixels * 4;
+            int prevSingleSrc = -1;
+            const uint8_t* prevSingleDst = nullptr;
+            for (size_t r = size_t(from); r < size_t(to); r++)
+            {
+                const auto& row = rows[r];
+                uint8_t* dstPtr = Bytes(row.Target, outRowBytes);
+                if (row.Kind == Enlarge32Row::WholeSingle && prevSingleDst && row.Source == prevSingleSrc)
+                {
+                    std::memcpy(dstPtr, prevSingleDst, size_t(outRowBytes));
+                    continue;
+                }
+                bool twoRows = row.Kind == Enlarge32Row::Two || row.Kind == Enlarge32Row::WholeTwo;
+                const uint8_t* uPtr = ReadView(row.Source, srcRowBytes, t_enlargeSpare0);
+                const uint8_t* lPtr = twoRows ? ReadView(row.Source + srcPitch, srcRowBytes, t_enlargeSpare1) : nullptr;
+                Enlarge32RowWasmSimd(twoRows ? colsTwoRef : columnsOne, uPtr, lPtr, twoRows, row.Kind == Enlarge32Row::Single, row.Upper, row.Lower,
+                                     row.Weight, p64, sourcePixels, dstPtr, outPixels);
+                if (row.Kind == Enlarge32Row::WholeSingle)
+                {
+                    prevSingleSrc = row.Source;
+                    prevSingleDst = dstPtr;
+                }
+            }
+            return;
+        }
+#endif
         std::vector<uint32_t> upper(static_cast<size_t>(padSource)), lower(static_cast<size_t>(padSource)), output(static_cast<size_t>(padOut)),
             check;
-        std::vector<uint16_t> lanes(static_cast<size_t>(padSource) * 4);
+        std::vector<uint16_t> lanes(static_cast<size_t>(padSource + 4) * 4, 0);
         for (size_t r = size_t(from); r < size_t(to); r++)
         {
             const auto& row = rows[r];
@@ -566,7 +888,7 @@ bool ScnVm::Enlarge32(int dst, int dstPitch, int dl, int dt, int dr, int db, int
             ReadBytes(row.Source, reinterpret_cast<uint8_t*>(upper.data()), sourcePixels * 4);
             if (twoRows)
                 ReadBytes(row.Source + srcPitch, reinterpret_cast<uint8_t*>(lower.data()), sourcePixels * 4);
-            if (!Enlarge32RowFast(level, twoRows ? columnsTwo : columnsOne, row, upper.data(), lower.data(), lanes.data(), padSource, output.data(),
+            if (!Enlarge32RowFast(level, twoRows ? colsTwoRef : columnsOne, row, upper.data(), lower.data(), lanes.data(), padSource, output.data(),
                                   padOut))
                 Enlarge32Walk(table, row, upper.data(), lower.data(), output.data());
             else if (verify)
@@ -585,18 +907,6 @@ bool ScnVm::Enlarge32(int dst, int dstPitch, int dl, int dt, int dr, int db, int
             WriteBytes(row.Target, reinterpret_cast<const uint8_t*>(output.data()), outPixels * 4);
         }
     };
-    // The rows on all cores where no row reads what another writes
-    int64_t srcFrom = 0, srcTo = 0, dstFrom = 0, dstTo = 0;
-    if (!rows.empty())
-    {
-        auto [minS, maxS] = std::minmax_element(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.Source < b.Source; });
-        auto [minT, maxT] = std::minmax_element(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.Target < b.Target; });
-        srcFrom = minS->Source;
-        srcTo = maxS->Source + int64_t(srcPitch) + sourcePixels * int64_t(4);
-        dstFrom = minT->Target;
-        dstTo = maxT->Target + outPixels * int64_t(4);
-    }
-    bool apart = srcTo <= dstFrom || dstTo <= srcFrom;
     constexpr const char* Routine = "enlarge32";
     if (apart && srcPitch > 0 && dstPitch > 0 && !rows.empty() && UseGpu(Routine, int64_t(rows.size()) * outPixels))
     {
@@ -636,11 +946,75 @@ bool ScnVm::Enlarge32(int dst, int dstPitch, int dl, int dt, int dr, int db, int
                 return true;
         }
     }
+    if (!rows.empty() && dstPitch > 0)
+        EnsureRows(rows[0].Target, dstPitch, int(rows.size()), outPixels * 4);
     if (apart && srcPitch > 0 && dstPitch > 0)
         ParallelRows::For(int(rows.size()), int64_t(rows.size()) * outPixels, runRows);
     else
         runRows(0, int(rows.size()));
     GpuDone(Routine);
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    if (apart && !rows.empty() && srcFrom >= 0 && dstFrom >= 0 && srcTo > srcFrom && dstTo > dstFrom
+        && uint64_t(srcTo) <= uint64_t(ScnAddressSpace::Size) && uint64_t(dstTo) <= uint64_t(ScnAddressSpace::Size))
+    {
+        static constexpr int kEnlargeWatchSlots[3][2] = {{6, 7}, {8, 9}, {10, 11}};
+        int slot = -1;
+        for (int k = 0; k < 3; k++)
+            if (m_enlarge32Memo[k].Has && m_enlarge32Memo[k].Src == src)
+            {
+                slot = k;
+                break;
+            }
+        if (slot < 0)
+        {
+            slot = m_enlarge32MemoNext;
+            m_enlarge32MemoNext = (m_enlarge32MemoNext + 1) % 3;
+        }
+        m_memory->SetWatch(kEnlargeWatchSlots[slot][0], uint64_t(srcFrom), uint64_t(srcTo));
+        m_memory->SetWatch(kEnlargeWatchSlots[slot][1], uint64_t(dstFrom), uint64_t(dstTo));
+        auto& m = m_enlarge32Memo[slot];
+        m.Has = true;
+        m.Dst = dst;
+        m.DstPitch = dstPitch;
+        m.Dl = dl;
+        m.Dt = dt;
+        m.Dr = dr;
+        m.Db = db;
+        m.Src = src;
+        m.SrcPitch = srcPitch;
+        m.Sl = sl;
+        m.St = st;
+        m.Sr = sr;
+        m.Sb = sb;
+        const int outRows = int(rows.size());
+        const int rowBytes = outPixels * 4;
+        const size_t outTotal = size_t(outRows) * size_t(rowBytes);
+        if (dstPitch > 0 && outRows > 0 && rowBytes > 0 && outTotal <= 12u * 1024u * 1024u)
+        {
+            m.OutRows = outRows;
+            m.OutRowBytes = rowBytes;
+            m.Output.resize(outTotal);
+            int dstStart = rows[0].Target;
+            int64_t spanLen = int64_t(outRows - 1) * dstPitch + rowBytes;
+            if (const uint8_t* base = m_memory->TryBlock(uint32_t(dstStart), spanLen))
+            {
+                for (int r = 0; r < outRows; r++)
+                    std::memcpy(m.Output.data() + size_t(r) * size_t(rowBytes), base + int64_t(r) * dstPitch, size_t(rowBytes));
+            }
+            else
+            {
+                for (int r = 0; r < outRows; r++)
+                    ReadBytes(rows[size_t(r)].Target, m.Output.data() + size_t(r) * size_t(rowBytes), rowBytes);
+            }
+        }
+        else
+        {
+            m.OutRows = 0;
+            m.OutRowBytes = 0;
+            m.Output.clear();
+        }
+    }
+#endif
     return true;
 }
 

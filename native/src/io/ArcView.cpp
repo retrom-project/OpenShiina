@@ -41,6 +41,15 @@ int64_t Length(std::FILE* file)
 ArcView::ArcView(const std::string& path)
     : m_name(path)
 {
+    if (auto* vfs = Files::GetVirtualFs())
+    {
+        auto sz = vfs->FileSize(path);
+        if (!sz || *sz < 0)
+            throw std::runtime_error("Cannot open " + path);
+        m_useVfs = true;
+        m_length = *sz;
+        return;
+    }
     m_file = Files::Open(path, "rb");
     if (!m_file)
         throw std::runtime_error("Cannot open " + path);
@@ -68,7 +77,14 @@ void ArcView::Ensure(int64_t offset, uint32_t size)
         want = uint32_t(m_length > start ? m_length - start : 0);
     m_window.resize(want);
     m_windowOffset = start;
-    size_t got = want != 0 && Seek(m_file, start) ? std::fread(m_window.data(), 1, want, m_file) : 0;
+    size_t got = 0;
+    if (want != 0)
+    {
+        if (m_useVfs)
+            got = Files::ReadAt(m_name, start, m_window.data(), want);
+        else if (Seek(m_file, start))
+            got = std::fread(m_window.data(), 1, want, m_file);
+    }
     m_window.resize(got);
 }
 
@@ -98,6 +114,8 @@ uint32_t ArcView::Read(int64_t offset, uint8_t* buffer, uint32_t count)
     // Large reads go straight to the buffer; small ones through the window
     if (count >= kWindowSize)
     {
+        if (m_useVfs)
+            return Files::ReadAt(m_name, offset, buffer, count);
         if (!Seek(m_file, offset))
             return 0;
         return uint32_t(std::fread(buffer, 1, count, m_file));

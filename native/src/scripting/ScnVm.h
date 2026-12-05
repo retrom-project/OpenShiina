@@ -139,15 +139,42 @@ public:
 
     // ---- Memory (ScnVm.cs) ----
 
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    uint8_t ReadByte(int address) { return *m_memory->ReadAt(uint32_t(address)); }
+    void WriteByte(int address, uint8_t value)
+    {
+        if (value == 0 && m_memory->IsUncommittedZero(uint32_t(address), 1))
+            return;
+        *At(address) = value;
+    }
+    uint16_t Read16(int address) { uint16_t v; std::memcpy(&v, m_memory->ReadAt(uint32_t(address)), 2); return v; }
+    void Write16(int address, int value)
+    {
+        uint16_t v = uint16_t(value);
+        if (v == 0 && m_memory->IsUncommittedZero(uint32_t(address), 2))
+            return;
+        std::memcpy(At(address), &v, 2);
+    }
+    int Read32(int address) { int v; std::memcpy(&v, m_memory->ReadAt(uint32_t(address)), 4); return v; }
+    void Write32(int address, int value)
+    {
+        if (value == 0 && m_memory->IsUncommittedZero(uint32_t(address), 4))
+            return;
+        std::memcpy(At(address), &value, 4);
+    }
+#else
     uint8_t ReadByte(int address) { return *At(address); }
     void WriteByte(int address, uint8_t value) { *At(address) = value; }
     uint16_t Read16(int address) { uint16_t v; std::memcpy(&v, At(address), 2); return v; }
     void Write16(int address, int value) { uint16_t v = uint16_t(value); std::memcpy(At(address), &v, 2); }
     int Read32(int address) { int v; std::memcpy(&v, At(address), 4); return v; }
     void Write32(int address, int value) { std::memcpy(At(address), &value, 4); }
+#endif
 
     /// The bytes [address, address + length) in place; they must not run past the top of the 4 GB.
     uint8_t* Bytes(int address, int length);
+    /// Pre-ensures the bounding span of a 2D row destination once before row loops (no-op on 64-bit mmap).
+    void EnsureRows(int start, int stride, int rows, int rowBytes);
     /// The memory the scripts' parts of the 4 GB have been given, in bytes.
     int64_t ScriptMemoryBytes() const { return m_memory->CommittedBytes(); }
     /// [address, address + length) does not run past the top of the 4 GB.
@@ -390,7 +417,7 @@ public:
     /// A file the scripts write: only save files, and only once op_AA82 allowed writes.
     bool WriteScriptFile(const std::string& path, const openshiina::Bytes& data);
     /// The memory the archives' files the scripts read are kept in, decoded.
-    int64_t FileCacheBytes = int64_t(64) << 20;
+    int64_t FileCacheBytes = int64_t(96) << 20;
     /// The background loader (00CE) reads on another thread, as the engine's does, and the files a
     /// scenario names are read ahead (ScnVm.ReadAhead). The player sets it; tests keep the frames
     /// the same from run to run without it (scnrun: SCNRUN_BGLOAD=1).
@@ -540,6 +567,15 @@ public:
     uint64_t HitTargetsKey();
     /// How many messages the scripts have set (0083, 00A0: the text window's, drawn over frames).
     uint64_t MessagesSet = 0;
+    /// Monotonic counter incremented when live gameplay dialogue is set or restored (0083 / 00A0 / 00A1).
+    int32_t GameplayTextEpoch = 0;
+    /// Full-resolution RGBA frame latched when the game generically captures a save thumbnail.
+    openshiina::Bytes SaveThumbRgba;
+    int32_t SaveThumbWidth = 0;
+    int32_t SaveThumbHeight = 0;
+    int32_t SaveThumbEpoch = 0;
+    void CaptureSaveThumbnailSource(int srcAddr, int srcStride, int srcBpp, int srcW, int srcH);
+    bool IsDisplaySurface(int address);
     /// How many times 04C7 looked under a point, and the last point (the scripts' coordinates,
     /// which can be the mouse's moved by a layer's offset).
     uint64_t HitTests = 0;
@@ -619,6 +655,27 @@ private:
     int LowerFreeRange(int address) const;
 
     std::unique_ptr<ScnAddressSpace> m_memory;
+#ifdef OPENSHIINA_PORTABLE_MEMORY
+    struct ScaleSseMemo
+    {
+        bool Has = false;
+        int Dst = 0, DstPitch = 0, Dl = 0, Dt = 0, Dr = 0, Db = 0;
+        int Src = 0, SrcPitch = 0, Sl = 0, St = 0, Sr = 0, Sb = 0;
+        int OutRows = 0, OutRowBytes = 0;
+        openshiina::Bytes Output;
+    };
+    ScaleSseMemo m_scaleSseMemo[2] = {};
+    int m_scaleSseMemoNext = 0;
+    ScaleSseMemo m_enlarge32Memo[3] = {};
+    int m_enlarge32MemoNext = 0;
+    struct SubpixelMemo
+    {
+        bool Has = false;
+        int Dst = 0, DstPitch = 0, Dtx = 0, Dty = 0, W = 0, H = 0;
+        int Src = 0, SrcPitch = 0, Stx = 0, Sty = 0;
+        bool V250 = false, AverageEdge = false, BottomTwo = false;
+    } m_subpixelMemo;
+#endif
     int m_heapTop = HeapRegion, m_codeTop = CodeRegion, m_namedTop = NamedRegion;
     int m_highTop = int(HighHeapRegion);
     const ScnOpcodes& m_opcodes;
@@ -765,6 +822,7 @@ private:
         uint32_t Start = 0, PausedAt = 0;
         /// The movie's sound (its MPEG audio stream; empty when it has none) and its music stream while it plays.
         openshiina::Bytes Wave;
+        std::shared_ptr<StreamingAudioBuffer> StreamAudio;
         int Sound = 0;
         /// The other player: where op_05D4 draws (surface, x, y), the latest frame, and v2.49's surface of op_05C9.
         bool Target = false;
@@ -902,7 +960,7 @@ private:
     static constexpr const char* ComposeRoutine = "sprites (04C4)";
     RunHeader ReadRun(int p);
     const uint8_t* ReadRow(int p, int dst, int bytes, int pixels);
-    void DrawRowPlain(int p, int dst, int skip, int visible, const SpriteBlend* blend);
+    void DrawRowPlain(int p, int dst, int skip, int visible, const SpriteBlend* blend, uint8_t* preMappedRow = nullptr);
     static void DrawRun(int method, int n, const uint8_t* src, int s, uint8_t* row, int d, int address, const SpriteBlend* blend);
     static void DrawRunAlpha(int method, int n, const uint8_t* src, int s, uint8_t* row, int d, int address, const SpriteBlend& blend);
     static void DrawRunTint(int method, int n, const uint8_t* src, int s, uint8_t* row, int d, int address, const SpriteBlend& blend);

@@ -112,6 +112,7 @@ bool ScnVm::Blur32(int dst, int dstStride, int w, int h, int src, int srcStride,
 {
     if (w <= 0 || h <= 0 || rx < 0 || ry < 0)
         return false;
+    EnsureRows(dst, dstStride, h, w * 4);
     if (rx == 0)
     {
         for (int y = 0; y < h; y++)
@@ -125,10 +126,10 @@ bool ScnVm::Blur32(int dst, int dstStride, int w, int h, int src, int srcStride,
         bool apart = src >= dstEnd || dst >= srcEnd || (src == dst && srcStride == dstStride);
         auto runRows = [&](int from, int to) {
             std::vector<int> line(size_t(w) * 4), ring(size_t(2 * rx + 1) * 4);
-            openshiina::Bytes output(size_t(w) * 4);
+            openshiina::Bytes output(size_t(w) * 4), srcSpare;
             for (int y = from; y < to; y++)
             {
-                const uint8_t* row = Bytes(src + y * srcStride, w * 4);
+                const uint8_t* row = ReadView(src + y * srcStride, w * 4, srcSpare);
                 for (size_t k = 0; k < line.size(); k++)
                     line[k] = row[k];
                 BlurLine(line, w, rx, output.data(), ring);
