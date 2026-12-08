@@ -385,8 +385,15 @@ public:
 
     void SetTitle(const std::string& title) override
     {
-        if (m_callbacks.set_title)
-            m_callbacks.set_title(m_callbacks.user, Utf8(title).c_str());
+        if (!m_callbacks.set_title)
+            return;
+        std::string utf8;
+        if (Text::GetActiveEncoding() != Text::Encoding::Cp932
+            && Text::DetectEncodingFromSamples({title}, Text::Encoding::Auto) == Text::Encoding::Cp932)
+            utf8 = Text::Cp932ToUtf8(title);
+        else
+            utf8 = Utf8(title);
+        m_callbacks.set_title(m_callbacks.user, utf8.c_str());
     }
 
     void SetFullScreen(bool fullScreen) override

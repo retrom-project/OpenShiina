@@ -1332,6 +1332,25 @@ void X86Cpu::ExecMmxOrSse(uint8_t op2, bool p66, bool pF2, bool pF3)
         else if (op2 == 0x55) { rlo = ~alo & blo; rhi = ~ahi & bhi; }
         else if (op2 == 0x56) { rlo = alo | blo; rhi = ahi | bhi; }
         else if (op2 == 0x57) { rlo = alo ^ blo; rhi = ahi ^ bhi; }
+        else if (p66) // packed double (SQRTPD / ADDPD / MULPD / SUBPD / MINPD / DIVPD / MAXPD)
+        {
+            auto evalPd = [&](uint64_t aBits, uint64_t bBits) -> uint64_t {
+                double x = DoubleFrom(aBits), y = DoubleFrom(bBits);
+                switch (op2)
+                {
+                case 0x51: return DoubleBits(std::sqrt(y));
+                case 0x58: return DoubleBits(x + y);
+                case 0x59: return DoubleBits(x * y);
+                case 0x5C: return DoubleBits(x - y);
+                case 0x5D: return (x < y) ? aBits : bBits;
+                case 0x5E: return DoubleBits(x / y);
+                case 0x5F: return (x > y) ? aBits : bBits;
+                default: return 0;
+                }
+            };
+            rlo = evalPd(alo, blo);
+            rhi = evalPd(ahi, bhi);
+        }
         else
         {
             Dwords128(rlo, rhi, [&](int k) -> uint32_t {
@@ -1355,12 +1374,18 @@ void X86Cpu::ExecMmxOrSse(uint8_t op2, bool p66, bool pF2, bool pF3)
         Xmm[2 * m.Reg + 1] = rhi;
         return;
     }
-    case 0xC6: // SHUFPS
+    case 0xC6: // SHUFPS / 66 SHUFPD
     {
         uint64_t blo, bhi;
         GetXmmRm(m, 16, blo, bhi);
         uint8_t ord = Fetch8();
         uint64_t alo = Xmm[2 * m.Reg], ahi = Xmm[2 * m.Reg + 1];
+        if (p66)
+        {
+            Xmm[2 * m.Reg] = (ord & 1) ? ahi : alo;
+            Xmm[2 * m.Reg + 1] = (ord & 2) ? bhi : blo;
+            return;
+        }
         uint64_t rlo, rhi;
         Dwords128(rlo, rhi, [&](int k) {
             return Lane32(k < 2 ? alo : blo, k < 2 ? ahi : bhi, (ord >> (2 * k)) & 3);
@@ -1369,13 +1394,29 @@ void X86Cpu::ExecMmxOrSse(uint8_t op2, bool p66, bool pF2, bool pF3)
         Xmm[2 * m.Reg + 1] = rhi;
         return;
     }
-    case 0xE6: // CVTDQ2PD (F3)
+    case 0xE6: // CVTDQ2PD (F3) / CVTTPD2DQ (66) / CVTPD2DQ (F2)
         if (pF3)
         {
             uint64_t blo, bhi;
             GetXmmRm(m, 8, blo, bhi);
             Xmm[2 * m.Reg] = DoubleBits(static_cast<double>(static_cast<int32_t>(blo & 0xFFFFFFFFu)));
             Xmm[2 * m.Reg + 1] = DoubleBits(static_cast<double>(static_cast<int32_t>(blo >> 32)));
+            return;
+        }
+        if (p66 || pF2)
+        {
+            uint64_t blo, bhi;
+            GetXmmRm(m, 16, blo, bhi);
+            auto toInt32 = [&](double d) -> uint32_t {
+                if (!std::isfinite(d))
+                    return 0x80000000u;
+                double v = p66 ? std::trunc(d) : RoundToEven(d);
+                return (v >= -2147483648.0 && v < 2147483648.0) ? static_cast<uint32_t>(static_cast<int32_t>(v)) : 0x80000000u;
+            };
+            uint32_t i0 = toInt32(DoubleFrom(blo));
+            uint32_t i1 = toInt32(DoubleFrom(bhi));
+            Xmm[2 * m.Reg] = uint64_t(i0) | (uint64_t(i1) << 32);
+            Xmm[2 * m.Reg + 1] = 0;
             return;
         }
         break;

@@ -170,7 +170,7 @@ void ScnVm::RegisterCore()
     Register(0x000C, [](ScnVm& vm, ScnContext& c, const ScnInstruction& i) {
         int raw = vm.Value(c, i.Args[0]);
         int id = raw & 0x7FFFFFFF;
-        if (id > 1000)
+        if (id >= Slots)
             return 2;
         int target = vm.Value(c, i.Args[1]);
         auto& s = vm.m_slots[size_t(id)];
@@ -194,7 +194,7 @@ void ScnVm::RegisterCore()
     // 000D slot: start the slot as a task from its entry
     Register(0x000D, [](ScnVm& vm, ScnContext& c, const ScnInstruction& i) {
         int slot = vm.Value(c, i.Args[0]);
-        if (slot < 0 || slot > 1000)
+        if (slot < 0 || slot >= Slots)
             return 2;
         auto& s = vm.m_slots[size_t(slot)];
         s.Pc = s.Entry;
@@ -209,7 +209,7 @@ void ScnVm::RegisterCore()
         vm.Value(c, i.Args[0]);
         int slot = vm.Value(c, i.Args[1]);
         vm.Value(c, i.Args[2]);
-        if (slot < 0 || slot > 1000)
+        if (slot < 0 || slot >= Slots)
             return 2;
         auto& s = vm.m_slots[size_t(slot)];
         s.Pc = s.Entry;
@@ -221,7 +221,7 @@ void ScnVm::RegisterCore()
     // 0012 slot, v: v = the slot's flags (1 while its thread runs, 0 after its end)
     Register(0x0012, [](ScnVm& vm, ScnContext& c, const ScnInstruction& i) {
         int slot = vm.Value(c, i.Args[0]);
-        if (slot < 0 || slot > 1000)
+        if (slot < 0 || slot >= Slots)
             return 2;
         vm.Store(c, i.Args[1], vm.m_slots[size_t(slot)].Flags);
         return 0;
@@ -229,7 +229,7 @@ void ScnVm::RegisterCore()
     // 000F slot (FUN_00415460): the slot stops and lets its module go: no code, flags 0
     Register(0x000F, [](ScnVm& vm, ScnContext& c, const ScnInstruction& i) {
         int slot = vm.Value(c, i.Args[0]);
-        if (slot < 0 || slot > 1000)
+        if (slot < 0 || slot >= Slots)
             return 2;
         auto& s = vm.m_slots[size_t(slot)];
         s.Flags = 0;
@@ -237,11 +237,12 @@ void ScnVm::RegisterCore()
         vm.TasksChanged();
         return 0;
     });
-    // 000E slot / 0011 slot (v2.37): the slot's flags 0 (it stops where it is) / 1 (it goes on from
-    // there); 0011 on a slot no label was given is an error
+    // 000E slot / 0011 slot: the slot's flags 0 (it stops where it is) / 1 (it goes on from
+    // there); 0011 on a slot no label was given is an error. v2.37 limits to 256; v2.4x/v2.50
+    // extend the task table to 1000 slots (0x3E8).
     Register(0x000E, [](ScnVm& vm, ScnContext& c, const ScnInstruction& i) {
         int slot = vm.Value(c, i.Args[0]);
-        if (slot < 0 || slot > 256)
+        if (slot < 0 || slot >= Slots)
             return 2;
         vm.m_slots[size_t(slot)].Flags = 0;
         vm.TasksChanged();
@@ -249,7 +250,7 @@ void ScnVm::RegisterCore()
     });
     Register(0x0011, [](ScnVm& vm, ScnContext& c, const ScnInstruction& i) {
         int slot = vm.Value(c, i.Args[0]);
-        if (slot < 0 || slot > 256)
+        if (slot < 0 || slot >= Slots)
             return 2;
         auto& s = vm.m_slots[size_t(slot)];
         if (s.CodeBase == 0)

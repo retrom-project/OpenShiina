@@ -146,6 +146,7 @@ public:
         if (value == 0 && m_memory->IsUncommittedZero(uint32_t(address), 1))
             return;
         *At(address) = value;
+        InvalidateDecoded(address, 1);
     }
     uint16_t Read16(int address) { uint16_t v; std::memcpy(&v, m_memory->ReadAt(uint32_t(address)), 2); return v; }
     void Write16(int address, int value)
@@ -154,6 +155,7 @@ public:
         if (v == 0 && m_memory->IsUncommittedZero(uint32_t(address), 2))
             return;
         std::memcpy(At(address), &v, 2);
+        InvalidateDecoded(address, 2);
     }
     int Read32(int address) { int v; std::memcpy(&v, m_memory->ReadAt(uint32_t(address)), 4); return v; }
     void Write32(int address, int value)
@@ -161,14 +163,28 @@ public:
         if (value == 0 && m_memory->IsUncommittedZero(uint32_t(address), 4))
             return;
         std::memcpy(At(address), &value, 4);
+        InvalidateDecoded(address, 4);
     }
 #else
     uint8_t ReadByte(int address) { return *At(address); }
-    void WriteByte(int address, uint8_t value) { *At(address) = value; }
+    void WriteByte(int address, uint8_t value)
+    {
+        *At(address) = value;
+        InvalidateDecoded(address, 1);
+    }
     uint16_t Read16(int address) { uint16_t v; std::memcpy(&v, At(address), 2); return v; }
-    void Write16(int address, int value) { uint16_t v = uint16_t(value); std::memcpy(At(address), &v, 2); }
+    void Write16(int address, int value)
+    {
+        uint16_t v = uint16_t(value);
+        std::memcpy(At(address), &v, 2);
+        InvalidateDecoded(address, 2);
+    }
     int Read32(int address) { int v; std::memcpy(&v, At(address), 4); return v; }
-    void Write32(int address, int value) { std::memcpy(At(address), &value, 4); }
+    void Write32(int address, int value)
+    {
+        std::memcpy(At(address), &value, 4);
+        InvalidateDecoded(address, 4);
+    }
 #endif
 
     /// The bytes [address, address + length) in place; they must not run past the top of the 4 GB.
@@ -653,6 +669,25 @@ private:
     bool ReadLargeAddressAware();
     void ClearRange(int start, int end) { m_memory->Discard(uint32_t(start), int64_t(end) - start); }
     int LowerFreeRange(int address) const;
+    void InvalidateDecoded(int address, int length)
+    {
+        if (length <= 0 || m_decoded.empty())
+            return;
+        uint64_t start = uint32_t(address);
+        uint64_t end = start + uint32_t(length);
+        if (end <= 0x100000000ull)
+        {
+            if (end <= m_decodedLo || start >= m_decodedHi)
+                return;
+            InvalidateDecodedSlow(start, end);
+        }
+        else
+        {
+            InvalidateDecodedSlow(start, 0x100000000ull);
+            InvalidateDecodedSlow(0, end - 0x100000000ull);
+        }
+    }
+    void InvalidateDecodedSlow(uint64_t start, uint64_t end);
 
     std::unique_ptr<ScnAddressSpace> m_memory;
 #ifdef OPENSHIINA_PORTABLE_MEMORY
@@ -682,6 +717,9 @@ private:
     IScnHost& m_host;
     std::vector<ScnContext> m_slots = std::vector<ScnContext>(Slots);
     std::unordered_map<int, std::unique_ptr<ScnInstruction>> m_decoded;
+    std::unordered_map<uint32_t, std::vector<int>> m_decodedByPage;
+    uint64_t m_decodedLo = UINT64_MAX;
+    uint64_t m_decodedHi = 0;
     std::vector<OpHandler> m_handlers = std::vector<OpHandler>(0x10000);
     std::unordered_map<int, OpHandler> m_handlers234, m_handlersBefore240;
     // The heap: blocks in use by address with their size, and the free ranges below the top

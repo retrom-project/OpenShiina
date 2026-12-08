@@ -122,9 +122,11 @@ void ScnVm::EnsureRows(int start, int stride, int rows, int rowBytes)
 
 void ScnVm::WriteBytes(int address, const uint8_t* bytes, int length)
 {
+    if (length <= 0)
+        return;
+    InvalidateDecoded(address, length);
 #ifdef OPENSHIINA_PORTABLE_MEMORY
-    if (length > 0)
-        m_memory->WriteBytes(uint32_t(address), bytes, length);
+    m_memory->WriteBytes(uint32_t(address), bytes, length);
 #else
     while (length > 0)
     {
@@ -197,9 +199,11 @@ openshiina::Bytes ScnVm::ReadBytes(int address, int count)
 
 void ScnVm::FillMemory(int dst, int count, uint8_t value)
 {
+    if (count <= 0)
+        return;
+    InvalidateDecoded(dst, count);
 #ifdef OPENSHIINA_PORTABLE_MEMORY
-    if (count > 0)
-        m_memory->FillBytes(uint32_t(dst), count, value);
+    m_memory->FillBytes(uint32_t(dst), count, value);
 #else
     while (count > 0)
     {
@@ -233,6 +237,7 @@ void ScnVm::MoveMemory(int dst, int src, int count)
 {
     if (count <= 0 || dst == src)
         return;
+    InvalidateDecoded(dst, count);
 #ifdef OPENSHIINA_PORTABLE_MEMORY
     if (IsContiguous(dst, count) && IsContiguous(src, count))
     {
@@ -630,16 +635,65 @@ bool ScnVm::LoadModule(int slot, const std::string& file, bool start)
     c.Flags = start ? 1 : 0;
     TasksChanged();
     // Decoded code of an older module at this address no longer applies
-    for (auto it = m_decoded.begin(); it != m_decoded.end();)
-        if (it->first >= at && it->first < at + int(code.size()) + 16)
-        {
-            Retire(std::move(it->second));
-            it = m_decoded.erase(it);
-        }
-        else
-            ++it;
+    InvalidateDecoded(at, int(code.size()) + 16);
     ForgetRoutines();
     return true;
+}
+
+void ScnVm::InvalidateDecodedSlow(uint64_t start, uint64_t end)
+{
+    if (start < m_decodedLo)
+        start = m_decodedLo;
+    if (end > m_decodedHi)
+        end = m_decodedHi;
+    if (start >= end)
+        return;
+    uint32_t firstPage = uint32_t(start >> 10);
+    uint32_t lastPage = uint32_t((end - 1) >> 10);
+    std::vector<int> victims;
+    for (uint32_t page = firstPage; page <= lastPage; ++page)
+    {
+        auto pit = m_decodedByPage.find(page);
+        if (pit == m_decodedByPage.end())
+            continue;
+        for (int at : pit->second)
+        {
+            auto dit = m_decoded.find(at);
+            if (dit == m_decoded.end())
+                continue;
+            uint64_t iStart = uint32_t(at);
+            uint64_t iEnd = std::min<uint64_t>(0x100000000ull, iStart + uint64_t(std::max(dit->second->Length, 1)));
+            if (iStart < end && start < iEnd)
+                victims.push_back(at);
+        }
+    }
+    for (int at : victims)
+    {
+        auto dit = m_decoded.find(at);
+        if (dit == m_decoded.end())
+            continue;
+        uint64_t iStart = uint32_t(at);
+        uint64_t iEnd = std::min<uint64_t>(0x100000000ull, iStart + uint64_t(std::max(dit->second->Length, 1)));
+        uint32_t p0 = uint32_t(iStart >> 10);
+        uint32_t p1 = uint32_t((iEnd - 1) >> 10);
+        for (uint32_t p = p0; p <= p1; ++p)
+        {
+            auto pit = m_decodedByPage.find(p);
+            if (pit == m_decodedByPage.end())
+                continue;
+            auto& vec = pit->second;
+            vec.erase(std::remove(vec.begin(), vec.end(), at), vec.end());
+            if (vec.empty())
+                m_decodedByPage.erase(pit);
+        }
+        Retire(std::move(dit->second));
+        m_decoded.erase(dit);
+    }
+    if (m_decoded.empty())
+    {
+        m_decodedLo = UINT64_MAX;
+        m_decodedHi = 0;
+    }
 }
 
 bool ScnVm::RunFrame(int maxRounds)
@@ -925,8 +979,19 @@ const ScnInstruction& ScnVm::Decode(ScnContext& c, int at, std::unique_ptr<ScnIn
         transient = std::move(ins);
         return *transient;
     }
+    int len = std::max(ins->Length, 1);
+    uint64_t iStart = uint32_t(at);
+    uint64_t iEnd = std::min<uint64_t>(0x100000000ull, iStart + uint64_t(len));
     auto& kept = m_decoded[at];
     kept = std::move(ins);
+    if (iStart < m_decodedLo)
+        m_decodedLo = iStart;
+    if (iEnd > m_decodedHi)
+        m_decodedHi = iEnd;
+    uint32_t p0 = uint32_t(iStart >> 10);
+    uint32_t p1 = uint32_t((iEnd - 1) >> 10);
+    for (uint32_t page = p0; page <= p1; ++page)
+        m_decodedByPage[page].push_back(at);
     return *kept;
 }
 
@@ -1064,11 +1129,11 @@ void ScnVm::Store(ScnContext& c, const ScnOperand& o, int value)
         Write32(Read32(address) + rel, value);
 }
 
-// ---- Shift-JIS text ----
+// ---- Script DBCS text (Shift-JIS / GBK / Big5) ----
 
 std::string SjisFold(const std::string& text)
 {
-    return Text::FoldCase(Text::Cp932ToUtf8(text));
+    return Text::FoldCase(Text::ToUtf8(text));
 }
 
 bool SjisEqualsIgnoreCase(const std::string& a, const std::string& b)
@@ -1088,8 +1153,18 @@ bool SjisStartsWithIgnoreCase(const std::string& text, const std::string& start)
     return t.compare(0, s.size(), s) == 0;
 }
 
+namespace {
+
+bool IsLead(uint8_t b)
+{
+    return Text::IsLeadByte(b, Text::GetActiveEncoding());
+}
+
+} // namespace
+
 std::string SjisTrim(const std::string& text)
 {
+    Text::Encoding enc = Text::GetActiveEncoding();
     auto white = [&](size_t at, size_t& length) {
         uint8_t b = uint8_t(text[at]);
         if (b == ' ' || (b >= 0x09 && b <= 0x0D))
@@ -1097,10 +1172,16 @@ std::string SjisTrim(const std::string& text)
             length = 1;
             return true;
         }
-        if (b == 0x81 && at + 1 < text.size() && uint8_t(text[at + 1]) == 0x40)
+        if (at + 1 < text.size())
         {
-            length = 2;
-            return true;
+            uint8_t b1 = uint8_t(text[at + 1]);
+            // Full-width ideographic space U+3000: 0x81 0x40 in CP932, 0xA1 0xA1 in GBK/Big5
+            if ((b == 0x81 && b1 == 0x40 && enc == Text::Encoding::Cp932)
+                || (b == 0xA1 && b1 == 0xA1 && (enc == Text::Encoding::Gbk || enc == Text::Encoding::Big5)))
+            {
+                length = 2;
+                return true;
+            }
         }
         return false;
     };
@@ -1112,19 +1193,13 @@ std::string SjisTrim(const std::string& text)
     while (at < text.size())
     {
         uint8_t b = uint8_t(text[at]);
-        size_t n = ((b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC)) && at + 1 < text.size() ? 2 : 1;
+        size_t n = IsLead(b) && at + 1 < text.size() ? 2 : 1;
         if (!white(at, length))
             end = at + n;
         at += n;
     }
     return text.substr(start, end - start);
 }
-
-namespace {
-
-bool IsLead(uint8_t b) { return (b >= 0x81 && b <= 0x9F) || (b >= 0xE0 && b <= 0xFC); }
-
-} // namespace
 
 size_t SjisFind(const std::string& text, char c, size_t from)
 {
