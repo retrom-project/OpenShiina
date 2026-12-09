@@ -311,7 +311,6 @@ void ScnVm::SkipTitleCall(ScnContext& c, std::optional<int> target)
         // gosub (7 bytes, as a goto: 58 02, 84 = a label, the offset) and an "if" after it
         if (instruction.Op == 0x0267 && instruction.Length == 7 && at + 7 < end && Decode(c, at + 7, next).Op == 0x01F4)
         {
-            m_decoded.erase(at);
             int offset = target.value_or(at + 7) - c.Base;
             uint8_t jump[7] = {0x58, 0x02, 0x84};
             std::memcpy(jump + 3, &offset, 4);

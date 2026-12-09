@@ -52,6 +52,7 @@ public sealed class ScnOpcodes
         ["ops_v218"] = new() { [0x04BD] = ["SPRITE234"] },
         ["ops_v219"] = new() { [0x04BD] = ["SPRITE234"] },
         ["ops_v236a"] = new() { [0x04BD] = ["SPRITE234"] },
+        ["ops_v249"] = new() { [0x009C] = ["GLYPH250"] },
         ["ops_v250"] = new() { [0x009C] = ["GLYPH250"] },
     };
 
@@ -126,6 +127,7 @@ public sealed class ScnOpcodes
     /// </summary>
     public static string TableName(string version, string? game = null) =>
         version.StartsWith("2.36") && game != null && s_v236aGames.Contains(game) ? "ops_v236a"
+            : version.StartsWith("2.48") ? "ops_v248"
             : version.StartsWith("2.47") || version.StartsWith("2.46") || version.StartsWith("2.45") || version.StartsWith("2.36") ? "ops_v247"
             : version.StartsWith("2.44") ? "ops_v244"
             : version.StartsWith("2.34") ? "ops_v234"
