@@ -9,6 +9,7 @@
 #include <algorithm>
 
 #include "text/Text.h"
+#include "text/Unicode.h"
 
 namespace openshiina::scripting {
 
@@ -280,10 +281,93 @@ game::TranslationTables* ScnVm::Tables()
 
 void ScnVm::Translate(const std::string& name, openshiina::Bytes& data)
 {
-    // A file of the archives as the scripts read it: a scenario translated by text.tsv, a translated
-    // scenario in Shift-JIS and gaiji
+    // A file of the archives as the scripts read it: external RTXTTHK1 text hook (for CP932
+    // scenarios), then text.tsv / UTF-8 scenario in Shift-JIS and gaiji.
     if (!EndsWithTxt(name))
         return;
+
+    if (m_textHook && m_textHook->IsActive() && Text::GetActiveEncoding() == Text::Encoding::Cp932 && !data.empty())
+    {
+        const bool hasBom = ScnGaiji::IsUtf8(data);
+        size_t at = LastSeparator(name);
+        std::string baseFile = Text::FoldCase(Text::Cp932ToUtf8(at == std::string::npos ? name : name.substr(at + 1)));
+
+        auto isWs = [](char32_t c) {
+            return (c >= 0x09 && c <= 0x0D) || c == 0x20 || c == 0x85 || c == 0xA0 || c == 0x1680
+                || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F
+                || c == 0x205F || c == 0x3000;
+        };
+
+        openshiina::Bytes rebuilt;
+        rebuilt.reserve(data.size() + data.size() / 2);
+        bool anyTranslated = false;
+        size_t pos = hasBom ? 3 : 0;
+        int lineNo = 0;
+
+        while (pos < data.size())
+        {
+            ++lineNo;
+            size_t end = pos;
+            while (end < data.size() && data[end] != '\n')
+                ++end;
+            size_t nextPos = (end < data.size()) ? end + 1 : end;
+            size_t textEnd = end;
+            while (textEnd > pos && data[textEnd - 1] == '\r')
+                --textEnd;
+
+            std::string lineUtf8 = hasBom
+                ? std::string(reinterpret_cast<const char*>(data.data() + pos), textEnd - pos)
+                : Text::Cp932ToUtf8(data.data() + pos, textEnd - pos);
+
+            char32_t firstNonWs = 0;
+            for (char32_t cp : Text::Utf8ToCodePoints(lineUtf8))
+            {
+                if (!isWs(cp))
+                {
+                    firstNonWs = cp;
+                    break;
+                }
+            }
+
+            // Translate message lines ONLY; keep ';', '$', and '【speaker】' intact in .TXT so
+            // START.SCN voice / nameplate / command logic is never disturbed (speaker names are
+            // translated at draw time via ScnVm::Translated).
+            bool isMessage = firstNonWs != 0 && firstNonWs != U';' && firstNonWs != U'$' && firstNonWs != U'【';
+            std::optional<std::string> mapped;
+            if (isMessage)
+            {
+                std::string id = baseFile + ":" + std::to_string(lineNo);
+                mapped = m_textHook->ResolveText(lineUtf8, id);
+            }
+
+            if (mapped)
+            {
+                anyTranslated = true;
+                openshiina::Bytes encoded = m_gaiji.MessageLine(*mapped, /*protectLeadingDirective=*/true);
+                rebuilt.insert(rebuilt.end(), encoded.begin(), encoded.end());
+                rebuilt.insert(rebuilt.end(), data.begin() + std::ptrdiff_t(textEnd), data.begin() + std::ptrdiff_t(nextPos));
+            }
+            else if (hasBom)
+            {
+                // Preserve untouched UTF-8 BOM scenario lines via UTF-8 re-encoding below if mixed
+                rebuilt.insert(rebuilt.end(), data.begin() + std::ptrdiff_t(pos), data.begin() + std::ptrdiff_t(nextPos));
+            }
+            else
+            {
+                rebuilt.insert(rebuilt.end(), data.begin() + std::ptrdiff_t(pos), data.begin() + std::ptrdiff_t(nextPos));
+            }
+            pos = nextPos;
+        }
+
+        if (anyTranslated && !hasBom)
+        {
+            data = std::move(rebuilt);
+            if (IScnFonts* fonts = m_host.Fonts())
+                fonts->Gaiji = &m_gaiji.Texts();
+            return;
+        }
+    }
+
     if (!ScnGaiji::IsUtf8(data))
         if (auto* tables = Tables())
         {

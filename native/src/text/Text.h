@@ -43,9 +43,15 @@ inline std::string ToUtf8(std::string_view raw) { return ToUtf8(raw, GetActiveEn
 std::string FromUtf8(std::string_view utf8, Encoding enc);
 inline std::string FromUtf8(std::string_view utf8) { return FromUtf8(utf8, GetActiveEncoding()); }
 
-/// Decodes a single character code (single byte, or lead * 256 + trail, or >0xFFFF Unicode) into a Unicode code point.
+/// Bit flag marking a direct Unicode codepoint in `int code` glyph requests (bypassing DBCS lookup).
+inline constexpr int kDirectUnicodeCodeFlag = 0x01000000;
+
+/// Decodes a single character code (single byte, or lead * 256 + trail, or kDirectUnicodeCodeFlag|cp) into a Unicode code point.
 char32_t DecodeCharCode(int code, Encoding enc);
 inline char32_t DecodeCharCode(int code) { return DecodeCharCode(code, GetActiveEncoding()); }
+
+/// True if (lead, trail) has a defined Shift-JIS (CP932) double-byte mapping.
+bool HasCp932Pair(uint8_t lead, uint8_t trail);
 
 /// Generic statistical + header encoding detector over sampled raw bytes (never uses game titles/hashes).
 Encoding DetectEncodingFromSamples(const std::vector<std::string_view>& samples, Encoding hint = Encoding::Auto);

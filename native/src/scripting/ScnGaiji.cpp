@@ -93,7 +93,7 @@ ScnGaiji::Kind ClassifyText(const std::string& text)
     if (text == " ")
         return ScnGaiji::Kind::Space;
     std::u32string cps = Text::Utf8ToCodePoints(text);
-    if (cps.size() == 1 && IsWideCjk(cps[0]))
+    if (cps.size() == 1 && (IsWideCjk(cps[0]) || cps[0] == 0x00B7))
         return ScnGaiji::Kind::Wide;
     return ScnGaiji::Kind::Letters;
 }
@@ -150,15 +150,55 @@ ScnGaiji::Kind ScnGaiji::KindOf(int code) const
     return found == m_kinds.end() ? Kind::None : found->second;
 }
 
+const std::vector<int>& ScnGaiji::OverflowCodes()
+{
+    static const std::vector<int> pool = [] {
+        auto isPrimaryLead = [](uint8_t lead) {
+            for (uint8_t k : kLeads)
+                if (k == lead)
+                    return true;
+            return false;
+        };
+        std::vector<int> out;
+        out.reserve(1024);
+        for (int lead = 0x81; lead <= 0xFC; ++lead)
+        {
+            if (lead > 0x9F && lead < 0xE0)
+                continue;
+            if (lead == 0xED || lead == 0xEE || isPrimaryLead(uint8_t(lead)))
+                continue;
+            for (int trail = 0x40; trail <= 0xFC; ++trail)
+            {
+                if (trail == 0x7F)
+                    continue;
+                if (!Text::HasCp932Pair(uint8_t(lead), uint8_t(trail)))
+                    out.push_back((lead << 8) | trail);
+            }
+        }
+        return out;
+    }();
+    return pool;
+}
+
 int ScnGaiji::CodeFor(const std::string& text)
 {
     if (auto found = m_codes.find(text); found != m_codes.end())
         return found->second;
     int n = int(m_codes.size());
-    if (n >= Codes)
-        return -1;
-    int trail = n % 188;
-    int code = kLeads[n / 188] << 8 | (trail < 63 ? 0x40 + trail : 0x80 + trail - 63);
+    int code = -1;
+    if (n < Codes)
+    {
+        int trail = n % 188;
+        code = kLeads[n / 188] << 8 | (trail < 63 ? 0x40 + trail : 0x80 + trail - 63);
+    }
+    else
+    {
+        const auto& extra = OverflowCodes();
+        size_t idx = size_t(n - Codes);
+        if (idx >= extra.size())
+            return -1;
+        code = extra[idx];
+    }
     m_codes[text] = code;
     m_texts[code] = text;
     m_kinds[code] = ClassifyText(text);
@@ -196,8 +236,46 @@ Bytes ScnGaiji::Scenario(const Bytes& utf8)
 Bytes ScnGaiji::Text(const std::string& text)
 {
     Bytes output;
-    Message(Text::Nfc(Text::Utf8ToCodePoints(text)), output, true);
+    Message(Text::Nfc(Text::Utf8ToCodePoints(text)), output, true, false);
     return output;
+}
+
+Bytes ScnGaiji::MessageLine(const std::string& text, bool protectLeadingDirective)
+{
+    Bytes output;
+    Message(Text::Nfc(Text::Utf8ToCodePoints(text)), output, true, protectLeadingDirective, /*endOnlyIfLatin=*/true);
+    return output;
+}
+
+std::string ScnGaiji::DecodeToUtf8(const uint8_t* data, size_t length, Text::Encoding enc) const
+{
+    if (!data || length == 0)
+        return {};
+    if (m_texts.empty() || enc == Text::Encoding::Utf8)
+        return Text::ToUtf8(data, length, enc);
+
+    std::string out;
+    out.reserve(length + length / 2);
+    for (size_t i = 0; i < length;)
+    {
+        uint8_t b = data[i];
+        if (Text::IsLeadByte(b, enc) && i + 1 < length)
+        {
+            int code = (int(b) << 8) | int(data[i + 1]);
+            if (auto it = m_texts.find(code); it != m_texts.end())
+            {
+                out.append(it->second);
+                i += 2;
+                continue;
+            }
+            out.append(Text::ToUtf8(data + i, 2, enc));
+            i += 2;
+            continue;
+        }
+        out.append(Text::ToUtf8(data + i, 1, enc));
+        ++i;
+    }
+    return out;
 }
 
 void ScnGaiji::Speaker(const std::u32string& line, Bytes& output)
@@ -427,15 +505,17 @@ bool ScnGaiji::TryEmitControlCode(const std::vector<std::u32string>& elements, s
     return true;
 }
 
-void ScnGaiji::Message(const std::u32string& line, Bytes& output, bool end)
+void ScnGaiji::Message(const std::u32string& line, Bytes& output, bool end, bool protectLeadingDirective, bool endOnlyIfLatin)
 {
     // A message line (or a speaker's): ShiinaRio inline "_" control codes stay raw ASCII; what
-    // Shift-JIS has stays Shift-JIS (except ASCII and Latin punctuation on Latin lines); single
-    // full-width CJK characters become unpaired Kind::Wide gaiji; proportional Latin/ASCII letters
-    // pair two a code (Kind::Letters); End after a message.
+    // Shift-JIS has stays Shift-JIS (except ASCII, Latin punctuation on Latin lines, and a leading
+    // directive character '【'/';'/'$' when protectLeadingDirective is set); single full-width CJK
+    // characters become unpaired Kind::Wide gaiji; proportional Latin/ASCII letters pair two a
+    // code (Kind::Letters); End after a message.
     std::string pending;
     bool hasPending = false;
     bool emittedProportional = false;
+    bool seenNonSpace = false;
     auto flush = [&] {
         if (hasPending)
         {
@@ -463,10 +543,28 @@ void ScnGaiji::Message(const std::u32string& line, Bytes& output, bool end)
                 }
                 output.insert(output.end(), ctrl.begin(), ctrl.end());
                 i = nextIndex;
+                seenNonSpace = true;
                 continue;
             }
         }
         const std::u32string& e = elements[i++];
+        const bool isWs = e.size() == 1 && IsWhiteSpace(e[0]);
+        const bool isFirstNonSpace = !seenNonSpace && !isWs;
+        if (!isWs)
+            seenNonSpace = true;
+
+        // Protect a translated dialogue line whose first non-whitespace character is '【', ';', or '$'
+        // from being misparsed by START.SCN as a speaker directive, comment, or command line.
+        if (protectLeadingDirective && isFirstNonSpace && e.size() == 1
+            && (e[0] == U'【' || e[0] == U';' || e[0] == U'$'))
+        {
+            flush();
+            AddCode(Text::CodePointsToUtf8(e), output);
+            if (e[0] != U'【')
+                emittedProportional = true;
+            continue;
+        }
+
         bool ascii = e.size() == 1 && e[0] < 0x80;
         bool letter = latin && e.size() == 1 && std::u32string_view(kLatinPunctuation).find(e[0]) != std::u32string_view::npos;
         if (!ascii && !letter)
@@ -506,7 +604,7 @@ void ScnGaiji::Message(const std::u32string& line, Bytes& output, bool end)
         }
     }
     flush();
-    if (end)
+    if (end && (!endOnlyIfLatin || latin))
         AddCode("", output);
 }
 

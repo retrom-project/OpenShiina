@@ -23,6 +23,7 @@
 #include "platform/Files.h"
 #include "scripting/ScnVm.h"
 #include "text/Text.h"
+#include "text/TextHook.h"
 
 namespace openshiina::web {
 
@@ -528,6 +529,8 @@ private:
 WasmVirtualFs g_vfs;
 std::unique_ptr<WebFonts> g_fonts;
 os_engine* g_engine = nullptr;
+Bytes g_textHookBytes;
+bool g_textHookFontPriority = false;
 std::string g_lastError;
 std::string g_reportScratch;
 Bytes g_rgbaFrame;
@@ -547,9 +550,65 @@ EMSCRIPTEN_KEEPALIVE void osi_vfs_reset()
         g_engine = nullptr;
     }
     g_fonts.reset();
+    g_textHookBytes.clear();
+    g_textHookFontPriority = false;
     g_vfs.Reset();
     Files::SetVirtualFs(&g_vfs);
     g_firstFrame = true;
+}
+
+EMSCRIPTEN_KEEPALIVE int32_t osi_text_hook_abi() { return 1; }
+
+EMSCRIPTEN_KEEPALIVE void osi_text_hook_clear()
+{
+    g_textHookBytes.clear();
+    g_textHookFontPriority = false;
+    if (g_fonts)
+        g_fonts->SetFontPriority(false);
+    if (g_engine)
+        os_set_text_hook(g_engine, nullptr, 0, nullptr, 0);
+}
+
+EMSCRIPTEN_KEEPALIVE int32_t osi_text_hook_load(const uint8_t* data, int32_t size)
+{
+    if (!data || size == 0)
+    {
+        osi_text_hook_clear();
+        return 1;
+    }
+    if (size < 0)
+    {
+        g_lastError = "RTXTTHK1 payload size is negative.";
+        return 0;
+    }
+    std::string parseError;
+    auto parsed = Text::TextHook::Parse(data, static_cast<size_t>(size), &parseError);
+    if (!parsed)
+    {
+        g_lastError = parseError.empty() ? "RTXTTHK1 payload invalid." : parseError;
+        return 0;
+    }
+    g_textHookBytes.assign(data, data + size);
+    g_textHookFontPriority = parsed->FontPriority();
+    if (!g_fonts)
+        g_fonts = std::make_unique<WebFonts>();
+    g_fonts->SetFontPriority(g_textHookFontPriority);
+    if (g_engine)
+    {
+        char err[512] = {};
+        if (!os_set_text_hook(g_engine, g_textHookBytes.data(), int32_t(g_textHookBytes.size()), err, sizeof(err)))
+        {
+            g_lastError = err[0] ? err : "RTXTTHK1 install failed.";
+            return 0;
+        }
+    }
+    g_lastError.clear();
+    return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE int32_t osi_text_hook_font_priority()
+{
+    return g_textHookFontPriority ? 1 : 0;
 }
 
 EMSCRIPTEN_KEEPALIVE int32_t osi_vfs_add_overlay_root(const char* relPrefix)
@@ -587,6 +646,7 @@ EMSCRIPTEN_KEEPALIVE int32_t osi_font_load(const uint8_t* data, int32_t size)
 {
     if (!g_fonts)
         g_fonts = std::make_unique<WebFonts>();
+    g_fonts->SetFontPriority(g_textHookFontPriority);
     return g_fonts->LoadSystemFont(data, static_cast<size_t>(std::max(0, size))) ? 1 : 0;
 }
 
@@ -594,7 +654,24 @@ EMSCRIPTEN_KEEPALIVE int32_t osi_font_load_overlay(const uint8_t* data, int32_t 
 {
     if (!g_fonts)
         g_fonts = std::make_unique<WebFonts>();
+    g_fonts->SetFontPriority(g_textHookFontPriority);
     return g_fonts->LoadOverlayFont(data, static_cast<size_t>(std::max(0, size))) ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int32_t osi_font_add_memory(const uint8_t* data, int32_t size)
+{
+    if (!g_fonts)
+        g_fonts = std::make_unique<WebFonts>();
+    g_fonts->SetFontPriority(g_textHookFontPriority);
+    return g_fonts->AddMemoryFonts(data, std::max(0, size));
+}
+
+EMSCRIPTEN_KEEPALIVE void osi_font_set_priority(int32_t enabled)
+{
+    g_textHookFontPriority = enabled != 0;
+    if (!g_fonts)
+        g_fonts = std::make_unique<WebFonts>();
+    g_fonts->SetFontPriority(g_textHookFontPriority);
 }
 
 EMSCRIPTEN_KEEPALIVE int32_t osi_font_probe_char(uint32_t codepoint, int32_t sizePx)
@@ -602,6 +679,34 @@ EMSCRIPTEN_KEEPALIVE int32_t osi_font_probe_char(uint32_t codepoint, int32_t siz
     if (!g_fonts)
         return 0;
     return static_cast<int32_t>(g_fonts->ProbeChar(codepoint, sizePx));
+}
+
+EMSCRIPTEN_KEEPALIVE int32_t osi_font_probe_char_for_family(const char* family, uint32_t codepoint, int32_t sizePx)
+{
+    if (!g_fonts)
+        return 0;
+    return static_cast<int32_t>(g_fonts->ProbeChar(codepoint, sizePx, family));
+}
+
+EMSCRIPTEN_KEEPALIVE int32_t osi_font_probe_advance_for_family(const char* family, uint32_t codepoint, int32_t sizePx)
+{
+    if (!g_fonts)
+        return 0;
+    return g_fonts->ProbeCharAdvance(codepoint, sizePx, family);
+}
+
+EMSCRIPTEN_KEEPALIVE int32_t osi_font_family_covers_sc(const char* family)
+{
+    if (!g_fonts)
+        return 0;
+    return g_fonts->FamilyCoversSc(family) ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE double osi_font_system_weight()
+{
+    if (!g_fonts)
+        return 0.0;
+    return static_cast<double>(g_fonts->SystemFontWeight());
 }
 
 EMSCRIPTEN_KEEPALIVE int32_t osi_create(const char* textEncoding)
@@ -671,6 +776,18 @@ EMSCRIPTEN_KEEPALIVE int32_t osi_create(const char* textEncoding)
     {
         os_set(g_engine, "text_encoding", textEncoding);
         g_fonts->ClearGlyphCache();
+    }
+    if (!g_textHookBytes.empty())
+    {
+        char hookErr[512] = {};
+        if (!os_set_text_hook(g_engine, g_textHookBytes.data(), int32_t(g_textHookBytes.size()), hookErr, sizeof(hookErr)))
+        {
+            os_destroy(g_engine);
+            g_engine = nullptr;
+            g_lastError = hookErr[0] ? hookErr : "Failed to install RTXTTHK1 text hook.";
+            return 0;
+        }
+        g_fonts->SetFontPriority(g_textHookFontPriority);
     }
 
     int32_t stride = 0;

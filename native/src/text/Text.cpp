@@ -319,10 +319,17 @@ std::string FromUtf8(std::string_view utf8, Encoding enc)
     }
 }
 
+bool HasCp932Pair(uint8_t lead, uint8_t trail)
+{
+    return LookupCp932Pair(lead, trail) != 0;
+}
+
 char32_t DecodeCharCode(int code, Encoding enc)
 {
     if (code < 0)
         return U'?';
+    if ((code & kDirectUnicodeCodeFlag) != 0)
+        return static_cast<char32_t>(code & 0x00FFFFFF);
     // Direct Unicode code point (e.g. from UTF-8 text or gaiji)
     if (code > 0xFFFF)
         return static_cast<char32_t>(code);

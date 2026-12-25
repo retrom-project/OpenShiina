@@ -177,6 +177,11 @@ OS_API int32_t os_gameplay_epoch(os_engine* engine);
  * returns null if none has been captured yet. Valid until the next os_frame or os_destroy. */
 OS_API const uint8_t* os_save_thumbnail(os_engine* engine, int32_t* width, int32_t* height, int32_t* epoch);
 
+/* Installs or clears an external RTXTTHK1 binary text translation hook on a live engine.
+ * Pass data == NULL or size == 0 to clear. Returns 1 on success, or 0 on validation failure
+ * with a NUL-terminated diagnostic in error (at most error_size bytes). */
+OS_API int32_t os_set_text_hook(os_engine* engine, const uint8_t* data, int32_t size, char* error, int32_t error_size);
+
 #ifdef __cplusplus
 }
 #endif

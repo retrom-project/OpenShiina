@@ -13,7 +13,23 @@ const HTTP_BLOCK_LIMIT = 262144; // 256 KiB aligned with retrom-runtime archiveF
 const READ_MAILBOX_LIMIT = 16 * HTTP_BLOCK_LIMIT; // 4 MiB bounded sync read mailbox
 const MAX_PARALLEL_READ_BLOCKS = 4; // matches retrom-runtime BlockScheduler active limit
 const MAX_OVERLAY_FONT_BYTES = 64 * 1024 * 1024;
+const MAX_TEXT_HOOK_BYTES = 64 * 1024 * 1024;
 const DIALOG_TEXT_BYTES = 16384;
+
+function normalizeTextHook(raw) {
+  if (raw == null) return null;
+  if (raw instanceof ArrayBuffer || Object.prototype.toString.call(raw) === "[object ArrayBuffer]") {
+    if (raw.byteLength === 0) return null;
+    if (raw.byteLength > MAX_TEXT_HOOK_BYTES) throw new Error("OPENSHIINA_TEXT_HOOK_INVALID");
+    return new Uint8Array(raw).slice().buffer;
+  }
+  if (ArrayBuffer.isView(raw)) {
+    if (raw.byteLength === 0) return null;
+    if (raw.byteLength > MAX_TEXT_HOOK_BYTES) throw new Error("OPENSHIINA_TEXT_HOOK_INVALID");
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength).slice().buffer;
+  }
+  throw new Error("OPENSHIINA_TEXT_HOOK_INVALID");
+}
 
 function normalizeSafeRelativePath(value, code) {
   if (typeof value !== "string") throw new Error(code);
@@ -186,6 +202,7 @@ export async function create(options) {
   const overlayRoots = normalizeOverlayRoots(options.overlayRoots);
   const visibleFiles = filterVisibleFiles(files, overlayRoots);
   const overlayFontPath = options.overlayFontPath ?? null;
+  const textHook = normalizeTextHook(options.textHook);
 
   // Bounded 4 MiB sync read mailbox: [state, length, completedEngineFrames, 0] + 4 MiB payload
   const readShared = new SharedArrayBuffer(16 + READ_MAILBOX_LIMIT);
@@ -382,12 +399,14 @@ export async function create(options) {
     const offscreen = canvas.transferControlToOffscreen();
     const transfer = [offscreen, font, audio.port];
     if (overlayFont) transfer.push(overlayFont);
+    if (textHook) transfer.push(textHook);
     worker.postMessage(
       {
         type: "start",
         files: visibleFiles,
         overlayRoots,
         overlayFont,
+        textHook,
         canvas: offscreen,
         readShared,
         dialogShared,

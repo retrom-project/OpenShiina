@@ -44,6 +44,7 @@
 #include "scripting/ScnGaiji.h"
 #include "scripting/ScnTypes.h"
 #include "scripting/X86Routine.h"
+#include "text/TextHook.h"
 
 namespace openshiina::scripting {
 
@@ -616,6 +617,9 @@ public:
     // ---- Text (ScnVm.Text.cs) ----
 
     static constexpr int TextRecords = 38, ScratchRecords = 18;
+    /// Installs or clears an external RTXTTHK1 translation text hook (null disables it).
+    void SetTextHook(std::shared_ptr<const Text::TextHook> hook);
+    const Text::TextHook* TextHook() const { return m_textHook.get(); }
     int RecordAddress(int index) const { return TextRegion + index * RecordSize; }
     /// BitBlt SRCCOPY between two 24-bit surfaces, clipped to both.
     void BitBlt(int dst, int x, int y, int width, int height, int src, int sx, int sy);
@@ -1187,8 +1191,20 @@ private:
     // a translated line (the record's own right edge can be the screen's) ----
     std::array<ScnGaiji::Kind, TextRecords> m_lastKind{};
     std::array<bool, TextRecords> m_inTranslation{};
+    std::array<bool, TextRecords> m_lineHasWide{};
+    std::array<bool, TextRecords> m_softBreakActive{};
     std::array<int, TextRecords> m_cellsOnLine{}, m_lineCells{};
-    std::tuple<ScnGaiji::Kind, bool, int, int> m_savedRecordState{};
+    std::tuple<ScnGaiji::Kind, bool, bool, bool, int, int> m_savedRecordState{};
+    // External RTXTTHK1 text hook + direct UTF-8 rendering state per text record
+    std::shared_ptr<const Text::TextHook> m_textHook;
+    std::unordered_map<std::string, int> m_hookStringCache;
+    std::unordered_set<int> m_utf8TextAddresses;
+    std::array<bool, TextRecords> m_utf8Record{};
+    std::array<bool, TextRecords> m_snapshotUtf8{};
+    bool m_savedRecordUtf8 = false;
+    bool IsUtf8Record(int rec);
+    std::pair<int, int> Utf8CharExtent(int rec, int font, const openshiina::Bytes& ch, int length);
+    const ScnGlyph& CachedGlyph(int rec, int font, int code);
     // strings.txt, names.tsv and strings.tsv: the original's Shift-JIS bytes -> the translation and
     // where its copy is in script memory (0 until first drawn)
     std::optional<std::unordered_map<std::string, std::pair<openshiina::Bytes, int>>> m_strings;

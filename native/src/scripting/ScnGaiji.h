@@ -27,13 +27,14 @@
 #include <vector>
 
 #include "io/Binary.h"
+#include "text/Text.h"
 
 namespace openshiina::scripting {
 
 class ScnGaiji
 {
 public:
-    /// How many codes there are in all.
+    /// How many primary codes there are in the original Shift-JIS free lead ranges (15 * 188).
     static constexpr int Capacity = 15 * 188;
 
     ScnGaiji();
@@ -72,11 +73,21 @@ public:
     Bytes Scenario(const Bytes& utf8);
     /// A translated text as a message line of the scripts (Shift-JIS and gaiji, End after it), for strings.txt.
     Bytes Text(const std::string& text);
+    /// A translated message line for a scenario `.TXT`: when `protectLeadingDirective` is true, a leading
+    /// `【`, `;`, or `$` is encoded as gaiji so START.SCN never misparses translated dialogue as a
+    /// speaker directive, comment, or command.
+    Bytes MessageLine(const std::string& text, bool protectLeadingDirective = true);
+
+    /// Decodes a script byte string (which may contain gaiji codes alongside `enc` bytes) to UTF-8,
+    /// stripping zero-width `End` gaiji markers.
+    std::string DecodeToUtf8(const uint8_t* data, size_t length, Text::Encoding enc = Text::GetActiveEncoding()) const;
 
 private:
     static constexpr int Codes = Capacity;
     // Codes kept back from pairs for single letters
     static constexpr int KeptForLetters = 400;
+
+    static const std::vector<int>& OverflowCodes();
 
     std::unordered_map<std::string, int> m_codes;
     std::map<int, std::string> m_texts;
@@ -87,7 +98,7 @@ private:
     bool PairsLeft(const std::string& pair) const { return m_codes.count(pair) != 0 || int(m_codes.size()) < Codes - KeptForLetters; }
     void Speaker(const std::u32string& line, Bytes& output);
     void Plain(const std::u32string& line, Bytes& output);
-    void Message(const std::u32string& line, Bytes& output, bool end);
+    void Message(const std::u32string& line, Bytes& output, bool end, bool protectLeadingDirective = false, bool endOnlyIfLatin = false);
     bool TryEmitControlCode(const std::vector<std::u32string>& elements, size_t& index, Bytes& ctrl, bool& isLineBreak);
     void AddCode(const std::string& text, Bytes& output);
 };
