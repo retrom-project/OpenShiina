@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <optional>
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_MULTIPLE_MASTERS_H
 #include FT_SFNT_NAMES_H
 #include FT_SYNTHESIS_H
 
@@ -20,6 +22,7 @@ namespace {
 
 constexpr float kStandInAscent = 0.859f;
 constexpr float kStandInAverageWidth = 0.5f;
+constexpr float kPinnedRegularWeight = 400.0f;
 
 FT_Library FtLib(void* p) { return static_cast<FT_Library>(p); }
 
@@ -27,6 +30,91 @@ bool IsWhitespaceCodepoint(uint32_t ch)
 {
     return ch == 0x09 || ch == 0x0A || ch == 0x0B || ch == 0x0C || ch == 0x0D || ch == 0x20 || ch == 0xA0 || ch == 0x1680
            || (ch >= 0x2000 && ch <= 0x200A) || ch == 0x202F || ch == 0x205F || ch == 0x3000;
+}
+
+bool IsWideDisplayCodepoint(uint32_t c)
+{
+    return (c >= 0x2E80 && c <= 0x9FFF) || (c >= 0xAC00 && c <= 0xD7AF)
+        || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFE10 && c <= 0xFE1F)
+        || (c >= 0xFE30 && c <= 0xFE6F) || (c >= 0xFF01 && c <= 0xFF60)
+        || (c >= 0xFFE0 && c <= 0xFFE6) || (c >= 0x20000 && c <= 0x3FFFF)
+        || c == 0x2014 || c == 0x2015 || c == 0x2018 || c == 0x2019
+        || c == 0x201C || c == 0x201D || c == 0x2026 || c == 0x2500;
+}
+
+/// Pins variable font `wght` axis to `targetWeight` (400.0 Regular) so variable fonts whose default
+/// instance is Thin (like NotoSansSC[wght].ttf) always render at crisp Regular weight.
+void PinVariableFontWeight(FT_Library lib, FT_Face face, float targetWeight = kPinnedRegularWeight)
+{
+    if (!lib || !face || !FT_HAS_MULTIPLE_MASTERS(face))
+        return;
+    FT_MM_Var* mm = nullptr;
+    if (FT_Get_MM_Var(face, &mm) != 0 || !mm)
+        return;
+    constexpr FT_ULong kWghtTag = FT_MAKE_TAG('w', 'g', 'h', 't');
+    std::vector<FT_Fixed> coords(mm->num_axis);
+    bool hasWght = false;
+    for (FT_UInt i = 0; i < mm->num_axis; ++i)
+    {
+        coords[i] = mm->axis[i].def;
+        if (mm->axis[i].tag == kWghtTag)
+        {
+            FT_Fixed wanted = static_cast<FT_Fixed>(std::lround(double(targetWeight) * 65536.0));
+            coords[i] = std::clamp(wanted, mm->axis[i].minimum, mm->axis[i].maximum);
+            hasWght = true;
+        }
+    }
+    if (hasWght)
+        (void)FT_Set_Var_Design_Coordinates(face, mm->num_axis, coords.data());
+    FT_Done_MM_Var(lib, mm);
+}
+
+float ReadVariableFontWeight(FT_Library lib, FT_Face face)
+{
+    if (!lib || !face || !FT_HAS_MULTIPLE_MASTERS(face))
+        return 0.0f;
+    FT_MM_Var* mm = nullptr;
+    if (FT_Get_MM_Var(face, &mm) != 0 || !mm)
+        return 0.0f;
+    constexpr FT_ULong kWghtTag = FT_MAKE_TAG('w', 'g', 'h', 't');
+    std::vector<FT_Fixed> coords(mm->num_axis, 0);
+    float weight = 0.0f;
+    if (FT_Get_Var_Design_Coordinates(face, mm->num_axis, coords.data()) == 0)
+    {
+        for (FT_UInt i = 0; i < mm->num_axis; ++i)
+        {
+            if (mm->axis[i].tag == kWghtTag)
+            {
+                weight = float(coords[i]) / 65536.0f;
+                break;
+            }
+        }
+    }
+    FT_Done_MM_Var(lib, mm);
+    return weight;
+}
+
+/// Probes whether `face` provides non-empty glyphs for ALL 24 canonical kScCoverageProbe characters.
+bool ProbeSimplifiedChineseCoverage(FT_Face face)
+{
+    if (!face)
+        return false;
+    FT_Set_Transform(face, nullptr, nullptr);
+    (void)FT_Set_Pixel_Sizes(face, 0, 16);
+    for (uint32_t cp : kScCoverageProbe)
+    {
+        FT_UInt index = FT_Get_Char_Index(face, cp);
+        if (index == 0)
+            return false;
+        if (FT_Load_Glyph(face, index, FT_LOAD_NO_BITMAP | FT_LOAD_TARGET_NORMAL) != 0)
+            if (FT_Load_Glyph(face, index, FT_LOAD_TARGET_NORMAL) != 0)
+                return false;
+        bool hasInk = (face->glyph->format == FT_GLYPH_FORMAT_OUTLINE && face->glyph->outline.n_points > 0)
+                   || (face->glyph->format == FT_GLYPH_FORMAT_BITMAP && face->glyph->bitmap.width > 0 && face->glyph->bitmap.rows > 0);
+        if (!hasInk)
+            return false;
+    }
+    return true;
 }
 
 std::vector<std::string> ExtractFamilyNames(FT_Face face)
@@ -82,10 +170,14 @@ struct WebFonts::Face
     FT_Face Ft = nullptr;
     std::vector<std::string> Families;
     std::shared_ptr<std::vector<uint8_t>> Bytes;
+    bool CoversSc = false;
 };
 
 struct WebFonts::Font
 {
+    int32_t ReqHeight = 16;
+    int32_t ReqWidth = 0;
+    Face* Requested = nullptr;
     Face* Own = nullptr;
     float Size = 16.0f;
     float ScaleX = 1.0f;
@@ -130,7 +222,9 @@ int32_t WebFonts::LoadFacesInto(const uint8_t* data, size_t length, std::vector<
         face->Bytes = shared;
         if (FT_New_Memory_Face(FtLib(m_library), face->Bytes->data(), FT_Long(face->Bytes->size()), index, &face->Ft) != 0)
             break;
+        PinVariableFontWeight(FtLib(m_library), face->Ft, kPinnedRegularWeight);
         face->Families = ExtractFamilyNames(face->Ft);
+        face->CoversSc = ProbeSimplifiedChineseCoverage(face->Ft);
         FT_Long total = face->Ft->num_faces;
         target.push_back(std::move(face));
         ++added;
@@ -156,6 +250,19 @@ bool WebFonts::LoadSystemFont(const uint8_t* data, size_t length)
     return true;
 }
 
+void WebFonts::SetFontPriority(bool enabled)
+{
+    if (m_fontPriority == enabled)
+        return;
+    m_fontPriority = enabled;
+    if (m_system)
+        ApplyMetrics(*m_system);
+    for (auto& [_, f] : m_fonts)
+        if (f)
+            ApplyMetrics(*f);
+    ClearGlyphCache();
+}
+
 void WebFonts::ClearGlyphCache()
 {
     if (m_system)
@@ -165,21 +272,74 @@ void WebFonts::ClearGlyphCache()
             f->Glyphs.clear();
 }
 
-WebFonts::GlyphSource WebFonts::ProbeChar(uint32_t ch, int32_t sizePx)
+WebFonts::GlyphSource WebFonts::ProbeChar(uint32_t ch, int32_t sizePx, const char* family)
 {
     os_font_request req{};
     req.height = sizePx > 0 ? sizePx : 16;
     req.weight = 400;
-    req.face = "System";
+    req.face = (family && family[0]) ? family : "System";
     auto f = Make(req);
     GlyphSource src = GlyphSource::None;
     (void)RenderChar(*f, ch, false, ch > 0xFF ? 0x8140 : int(ch), &src);
     return src;
 }
 
+bool WebFonts::FamilyCoversSc(const char* family) const
+{
+    std::string target = family ? family : "";
+    while (!target.empty() && target.back() == ' ')
+        target.pop_back();
+    while (!target.empty() && target.front() == ' ')
+        target.erase(target.begin());
+
+    if (!target.empty())
+    {
+        for (const auto* list : {&m_memoryFaces, &m_overlayFaces, &m_systemFaces})
+            for (const auto& face : *list)
+                for (const auto& name : face->Families)
+                    if (Text::EqualsIgnoreCase(name, target))
+                        return face->CoversSc;
+        return false;
+    }
+    return !m_systemFaces.empty() && m_systemFaces.front()->CoversSc;
+}
+
+float WebFonts::SystemFontWeight() const
+{
+    if (!m_library || m_systemFaces.empty() || !m_systemFaces.front()->Ft)
+        return 0.0f;
+    return ReadVariableFontWeight(FtLib(m_library), m_systemFaces.front()->Ft);
+}
+
+void WebFonts::ApplyMetrics(Font& font) const
+{
+    font.Own = (font.Requested && (!m_fontPriority || font.Requested->CoversSc)) ? font.Requested : nullptr;
+    font.ScaleX = 1.0f;
+    if (font.Own && font.Own->Ft)
+    {
+        FT_Face ft = font.Own->Ft;
+        float units = float(std::max<FT_UShort>(1, ft->units_per_EM));
+        float cell = float(std::max<FT_Short>(1, FT_Short(ft->ascender - ft->descender)));
+        font.Size = font.ReqHeight > 0 ? (font.ReqHeight * units / cell) : (font.ReqHeight < 0 ? float(-font.ReqHeight) : 16.0f);
+        if (font.ReqWidth > 0)
+            font.ScaleX = font.ReqWidth / (font.Size * kStandInAverageWidth);
+        font.Ascent = int(std::lround(ft->ascender * font.Size / units));
+        font.Descent = int(std::lround(-ft->descender * font.Size / units));
+        return;
+    }
+    float em = font.ReqHeight > 0 ? float(font.ReqHeight) : (font.ReqHeight < 0 ? float(-font.ReqHeight) : 16.0f);
+    font.Size = em;
+    if (font.ReqWidth > 0)
+        font.ScaleX = font.ReqWidth / (em * kStandInAverageWidth);
+    font.Ascent = int(std::lround(em * kStandInAscent));
+    font.Descent = int(std::lround(em)) - font.Ascent;
+}
+
 std::unique_ptr<WebFonts::Font> WebFonts::Make(const os_font_request& r)
 {
     auto font = std::make_unique<Font>();
+    font->ReqHeight = r.height;
+    font->ReqWidth = r.width;
     font->Bold = r.weight >= 600;
     font->Italic = r.italic != 0;
     std::string family = r.face ? r.face : "";
@@ -191,27 +351,9 @@ std::unique_ptr<WebFonts::Font> WebFonts::Make(const os_font_request& r)
     for (auto& face : m_memoryFaces)
         for (const auto& name : face->Families)
             if (Text::EqualsIgnoreCase(name, family))
-                font->Own = face.get();
+                font->Requested = face.get();
 
-    if (font->Own)
-    {
-        FT_Face ft = font->Own->Ft;
-        float units = float(std::max<FT_UShort>(1, ft->units_per_EM));
-        float cell = float(std::max<FT_Short>(1, FT_Short(ft->ascender - ft->descender)));
-        font->Size = r.height > 0 ? (r.height * units / cell) : (r.height < 0 ? float(-r.height) : 16.0f);
-        if (r.width > 0)
-            font->ScaleX = r.width / (font->Size * kStandInAverageWidth);
-        font->Ascent = int(std::lround(ft->ascender * font->Size / units));
-        font->Descent = int(std::lround(-ft->descender * font->Size / units));
-        return font;
-    }
-
-    float em = r.height > 0 ? float(r.height) : (r.height < 0 ? float(-r.height) : 16.0f);
-    font->Size = em;
-    if (r.width > 0)
-        font->ScaleX = r.width / (em * kStandInAverageWidth);
-    font->Ascent = int(std::lround(em * kStandInAscent));
-    font->Descent = int(std::lround(em)) - font->Ascent;
+    ApplyMetrics(*font);
     return font;
 }
 
@@ -270,7 +412,7 @@ void WebFonts::TextExtent(int32_t font, const uint8_t* text, int32_t length, int
             if (step > 1 && i + int32_t(step) <= length)
             {
                 auto cps = Text::Utf8ToCodePoints(std::string_view(reinterpret_cast<const char*>(text + i), step));
-                code = cps.empty() ? '?' : int(cps.front());
+                code = cps.empty() ? '?' : (Text::kDirectUnicodeCodeFlag | int(cps.front()));
                 i += int32_t(step) - 1;
             }
         }
@@ -279,7 +421,7 @@ void WebFonts::TextExtent(int32_t font, const uint8_t* text, int32_t length, int
             code = (code << 8) | text[++i];
         }
         bool gaiji = m_gaiji.count(code) != 0;
-        if (f.Own || gaiji)
+        if (f.Own || gaiji || (code & Text::kDirectUnicodeCodeFlag) != 0)
         {
             os_glyph g{};
             Glyph(font, code, g, nullptr, 0);
@@ -333,6 +475,14 @@ int32_t WebFonts::Glyph(int32_t font, int32_t code, os_glyph& out, uint8_t* bits
 
 ScnGlyph WebFonts::RenderCode(Font& f, int code)
 {
+    if ((code & Text::kDirectUnicodeCodeFlag) != 0)
+    {
+        uint32_t cp = static_cast<uint32_t>(code & 0x00FFFFFF);
+        bool wide = IsWideDisplayCodepoint(cp);
+        bool proportional = (f.Own != nullptr) || !wide;
+        int syntheticCode = wide ? 0x8140 : int(cp <= 0xFF ? cp : 0x41);
+        return RenderChar(f, cp, proportional, syntheticCode);
+    }
     char32_t cp = Text::DecodeCharCode(code);
     return RenderChar(f, uint32_t(cp), f.Own != nullptr, code);
 }
@@ -349,14 +499,37 @@ ScnGlyph WebFonts::RenderChar(Font& f, uint32_t ch, bool proportional, int code,
     };
     std::vector<CandidateFace> candidates;
     candidates.reserve(1 + m_overlayFaces.size() + m_systemFaces.size());
-    if (f.Own && f.Own->Ft)
-        candidates.push_back({f.Own->Ft, GlyphSource::Memory});
-    for (const auto& ov : m_overlayFaces)
-        if (ov && ov->Ft)
-            candidates.push_back({ov->Ft, GlyphSource::Overlay});
-    for (const auto& sys : m_systemFaces)
-        if (sys && sys->Ft)
-            candidates.push_back({sys->Ft, GlyphSource::System});
+
+    if (!m_fontPriority)
+    {
+        if (f.Own && f.Own->Ft)
+            candidates.push_back({f.Own->Ft, GlyphSource::Memory});
+        for (const auto& ov : m_overlayFaces)
+            if (ov && ov->Ft)
+                candidates.push_back({ov->Ft, GlyphSource::Overlay});
+        for (const auto& sys : m_systemFaces)
+            if (sys && sys->Ft)
+                candidates.push_back({sys->Ft, GlyphSource::System});
+    }
+    else
+    {
+        // Under font_priority=true: preserve game/overlay fonts that cover all 24 canonical
+        // kScCoverageProbe chars (with host CJK System as per-glyph fallback); otherwise switch to
+        // host CJK System primary and keep incomplete game/overlay faces as secondary fallback.
+        if (f.Requested && f.Requested->Ft && f.Requested->CoversSc)
+            candidates.push_back({f.Requested->Ft, GlyphSource::Memory});
+        for (const auto& ov : m_overlayFaces)
+            if (ov && ov->Ft && ov->CoversSc)
+                candidates.push_back({ov->Ft, GlyphSource::Overlay});
+        for (const auto& sys : m_systemFaces)
+            if (sys && sys->Ft)
+                candidates.push_back({sys->Ft, GlyphSource::System});
+        if (f.Requested && f.Requested->Ft && !f.Requested->CoversSc)
+            candidates.push_back({f.Requested->Ft, GlyphSource::Memory});
+        for (const auto& ov : m_overlayFaces)
+            if (ov && ov->Ft && !ov->CoversSc)
+                candidates.push_back({ov->Ft, GlyphSource::Overlay});
+    }
 
     const int cell = proportional ? 0 : Advance(f, code);
     const bool isSpace = IsWhitespaceCodepoint(ch);

@@ -868,6 +868,21 @@ async function startEngine(msg) {
     }
   }
 
+  // Load optional external RTXTTHK1 translation text hook (also sets WebFonts font_priority)
+  if (msg.textHook) {
+    const hookBytes = new Uint8Array(msg.textHook);
+    if (hookBytes.length > 0) {
+      const hPtr = wasm._malloc(hookBytes.length);
+      wasm.HEAPU8.set(hookBytes, hPtr);
+      const hookOk = wasm._osi_text_hook_load(hPtr, hookBytes.length);
+      wasm._free(hPtr);
+      if (!hookOk) {
+        const errPtr = wasm._osi_last_error();
+        throw new Error(errPtr ? wasm.UTF8ToString(errPtr) : "OPENSHIINA_TEXT_HOOK_INVALID");
+      }
+    }
+  }
+
   // Initialize OpenShiina engine
   const encStr = msg.textEncoding || "auto";
   const encLen = wasm.lengthBytesUTF8(encStr) + 1;

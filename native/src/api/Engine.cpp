@@ -27,6 +27,7 @@
 #include "scripting/ParallelRows.h"
 #include "scripting/ScnVm.h"
 #include "text/Text.h"
+#include "text/TextHook.h"
 
 #ifdef _WIN32
 #include "platform/GdiFonts.h"
@@ -393,6 +394,9 @@ public:
             utf8 = Text::Cp932ToUtf8(title);
         else
             utf8 = Utf8(title);
+        if (TextHook && TextHook->IsActive())
+            if (auto translated = TextHook->ResolveTitle(utf8))
+                utf8 = std::move(*translated);
         m_callbacks.set_title(m_callbacks.user, utf8.c_str());
     }
 
@@ -442,9 +446,18 @@ public:
 
     int MessageBox(const std::string& text, const std::string& caption, int type) override
     {
-        Log(std::format("[message box {}] {}", type, Utf8(text)));
+        std::string utf8Text = Utf8(text);
+        std::string utf8Caption = Utf8(caption);
+        if (TextHook && TextHook->IsActive())
+        {
+            if (auto translated = TextHook->ResolveText(utf8Text))
+                utf8Text = std::move(*translated);
+            if (auto translated = TextHook->ResolveTitle(utf8Caption))
+                utf8Caption = std::move(*translated);
+        }
+        Log(std::format("[message box {}] {}", type, utf8Text));
         if (m_callbacks.message_box)
-            return m_callbacks.message_box(m_callbacks.user, Utf8(text).c_str(), Utf8(caption).c_str(), type);
+            return m_callbacks.message_box(m_callbacks.user, utf8Text.c_str(), utf8Caption.c_str(), type);
         return (type & 0xF) == 4 || (type & 0xF) == 3 ? 6 : 1;    // yes / OK
     }
 
@@ -491,6 +504,9 @@ public:
     /// os_set "translation": empty for the game folder's own translation folder, "none" for the game as
     /// it shipped, or a folder to read the translation from (a shared one the player downloaded).
     std::string Translation;
+
+    /// Optional external RTXTTHK1 text translation hook.
+    std::shared_ptr<const Text::TextHook> TextHook;
 
 private:
     std::string SavePath(const std::string& name)
@@ -897,6 +913,37 @@ const uint8_t* os_save_thumbnail(os_engine* engine, int32_t* width, int32_t* hei
     if (height) *height = engine->Vm->SaveThumbHeight;
     if (epoch) *epoch = engine->Vm->SaveThumbEpoch;
     return engine->Vm->SaveThumbRgba.data();
+}
+
+int32_t os_set_text_hook(os_engine* engine, const uint8_t* data, int32_t size, char* error, int32_t error_size)
+{
+    if (!engine || !engine->Vm || !engine->Host)
+    {
+        CopyText("Invalid engine handle.", error, error_size);
+        return 0;
+    }
+    if (!data || size == 0)
+    {
+        engine->Host->TextHook.reset();
+        engine->Vm->SetTextHook(nullptr);
+        return 1;
+    }
+    if (size < 0)
+    {
+        CopyText("RTXTTHK1 payload size is negative.", error, error_size);
+        return 0;
+    }
+    std::string parseError;
+    auto parsed = Text::TextHook::Parse(data, static_cast<size_t>(size), &parseError);
+    if (!parsed)
+    {
+        CopyText(parseError.empty() ? "Invalid RTXTTHK1 payload." : parseError, error, error_size);
+        return 0;
+    }
+    auto shared = std::make_shared<Text::TextHook>(std::move(*parsed));
+    engine->Host->TextHook = shared;
+    engine->Vm->SetTextHook(std::move(shared));
+    return 1;
 }
 
 } // extern "C"

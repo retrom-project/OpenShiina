@@ -112,6 +112,42 @@ const openshiina::Bytes& Zenkaku()
 
 bool IsLead(int b) { return Text::IsLeadByte(uint8_t(b)); }
 
+char32_t DecodeUtf8First(const uint8_t* p, int length)
+{
+    if (!p || length <= 0)
+        return U'?';
+    uint8_t b = p[0];
+    if (b < 0x80)
+        return char32_t(b);
+    if ((b & 0xE0) == 0xC0 && length >= 2 && (p[1] & 0xC0) == 0x80)
+        return char32_t(((b & 0x1Fu) << 6) | (p[1] & 0x3Fu));
+    if ((b & 0xF0) == 0xE0 && length >= 3 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80)
+        return char32_t(((b & 0x0Fu) << 12) | ((p[1] & 0x3Fu) << 6) | (p[2] & 0x3Fu));
+    if ((b & 0xF8) == 0xF0 && length >= 4 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80)
+        return char32_t(((b & 0x07u) << 18) | ((p[1] & 0x3Fu) << 12) | ((p[2] & 0x3Fu) << 6) | (p[3] & 0x3Fu));
+    return U'?';
+}
+
+bool IsUtf8Wide(char32_t c)
+{
+    return (c >= 0x2E80 && c <= 0x9FFF) || (c >= 0xAC00 && c <= 0xD7AF)
+        || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFE10 && c <= 0xFE1F)
+        || (c >= 0xFE30 && c <= 0xFE6F) || (c >= 0xFF01 && c <= 0xFF60)
+        || (c >= 0xFFE0 && c <= 0xFFE6) || (c >= 0x20000 && c <= 0x3FFFF)
+        || c == 0x2014 || c == 0x2015 || c == 0x2018 || c == 0x2019
+        || c == 0x201C || c == 0x201D || c == 0x2026 || c == 0x2500;
+}
+
+openshiina::Bytes Cp932KinsokuBytes(char32_t cp)
+{
+    int code = Text::Cp932Code(cp);
+    if (code < 0)
+        return {};
+    if (code > 0xFF)
+        return {uint8_t(code >> 8), uint8_t(code & 0xFF), 0};
+    return {uint8_t(code), 0};
+}
+
 // 0xFB403C / 0xFA0F90 (FUN_00408EB0): for destination alpha da and source alpha sa (index da | sa
 // << 8), the source's share of the result and the result's alpha
 struct LayerTables
@@ -183,12 +219,82 @@ void DrawLayerRow(uint8_t* out, const uint8_t* bits, int count, uint32_t opaque,
 int ScnVm::G(int rec, int field) { return Read32(rec + 4 * field); }
 void ScnVm::S(int rec, int field, int value) { Write32(rec + 4 * field, value); }
 
+void ScnVm::SetTextHook(std::shared_ptr<const Text::TextHook> hook)
+{
+    m_textHook = std::move(hook);
+    m_hookStringCache.clear();
+    m_utf8TextAddresses.clear();
+    m_utf8Record.fill(false);
+    m_snapshotUtf8.fill(false);
+    m_savedRecordUtf8 = false;
+    m_madeGlyphs.clear();
+    m_madeAscents.clear();
+    for (auto& g : m_glyphs)
+        g.clear();
+    ForgetKept();
+}
+
+bool ScnVm::IsUtf8Record(int rec)
+{
+    return m_utf8Record[size_t(G(rec, RIndex) % TextRecords)] || Text::GetActiveEncoding() == Text::Encoding::Utf8;
+}
+
+const ScnGlyph& ScnVm::CachedGlyph(int rec, int font, int code)
+{
+    auto& cache = m_glyphs[size_t(G(rec, RIndex) % TextRecords)];
+    auto cached = cache.find(code);
+    if (cached != cache.end())
+        return cached->second;
+    auto* fonts = m_host.Fonts();
+    ScnGlyph made;
+    if (fonts)
+    {
+        static const std::string renderName = "text: glyph made";
+        TextTime renderTime(*this, renderName);
+        auto request = m_fontRequests.find(font);
+        if (request == m_fontRequests.end())
+            made = fonts->Glyph(font, code);
+        else
+        {
+            auto key = std::pair(request->second, code);
+            auto known = m_madeGlyphs.find(key);
+            if (known != m_madeGlyphs.end())
+                made = known->second;
+            else
+            {
+                if (m_madeGlyphs.size() >= MadeGlyphsMax)
+                    m_madeGlyphs.clear();
+                made = fonts->Glyph(font, code);
+                m_madeGlyphs[key] = made;
+            }
+        }
+    }
+    return cache.emplace(code, std::move(made)).first->second;
+}
+
+std::pair<int, int> ScnVm::Utf8CharExtent(int rec, int font, const openshiina::Bytes& ch, int length)
+{
+    char32_t cp = DecodeUtf8First(ch.data(), length);
+    bool wide = IsUtf8Wide(cp);
+    int h = G(rec, RFixedH) != 0 ? G(rec, RFixedH) : G(rec, RHeight);
+    if (wide && G(rec, RFixedW) != 0)
+        return {G(rec, RFixedW), h};
+    if (!m_host.Fonts())
+        return {wide ? G(rec, RWidePitch) : G(rec, RPitch), h};
+    int code = Text::kDirectUnicodeCodeFlag | int(cp);
+    const ScnGlyph& glyph = CachedGlyph(rec, font, code);
+    int w = glyph.CellIncX > 0 ? int(glyph.CellIncX) : (wide ? G(rec, RWidePitch) : G(rec, RPitch));
+    return {w, h};
+}
+
 void ScnVm::ResetRecord(int index)
 {
     // FUN_004343D0: a record's defaults
     int rec = RecordAddress(index);
     FillMemory(rec, RecordSize, 0);
     m_fontCharSets.erase(rec);
+    m_utf8Record[size_t(index % TextRecords)] = false;
+    m_snapshotUtf8[size_t(index % TextRecords)] = false;
     S(rec, RIndex, index);
     S(rec, RHeight, 0x10);
     S(rec, RWeight, 400);
@@ -223,6 +329,33 @@ void ScnVm::ResetRecord(int index)
 
 int ScnVm::Translated(int text)
 {
+    // External RTXTTHK1 text hook first: resolves speakers, choices, UI labels, and dialogue
+    // into direct UTF-8 VM buffers (bypassing Shift-JIS/CP932 loss and gaiji table limits).
+    if (m_textHook && m_textHook->IsActive() && text != 0)
+    {
+        if (m_utf8TextAddresses.count(text) != 0)
+            return text;
+        int length = StringLength(text);
+        if (length > 0 && length <= 16384)
+        {
+            auto bytes = ReadBytes(text, length);
+            std::string rawKey(bytes.begin(), bytes.end());
+            if (auto cached = m_hookStringCache.find(rawKey); cached != m_hookStringCache.end())
+                return cached->second;
+            std::string utf8 = m_gaiji.DecodeToUtf8(bytes.data(), bytes.size(), Text::GetActiveEncoding());
+            if (auto mapped = m_textHook->ResolveText(utf8); mapped && !mapped->empty())
+            {
+                openshiina::Bytes copy(mapped->begin(), mapped->end());
+                copy.push_back(0);
+                int addr = AllocateCopy(copy);
+                m_utf8TextAddresses.insert(addr);
+                if (m_hookStringCache.size() < 16384)
+                    m_hookStringCache.emplace(std::move(rawKey), addr);
+                return addr;
+            }
+        }
+    }
+
     // The text to draw for text: its translation in strings.txt (one original a line:
     // "original<tab>translation", UTF-8) or the tables' names.tsv and strings.tsv when the whole of
     // it is there, else itself
@@ -327,6 +460,7 @@ void ScnVm::SetText(int rec, int x, int y, int text)
     m_lastKind[index] = ScnGaiji::Kind::None;
     m_inTranslation[index] = false;
     m_cellsOnLine[index] = 0;
+    m_utf8Record[index] = (m_utf8TextAddresses.count(text) != 0);
     if (x != -1)
     {
         S(rec, RX, x);
@@ -630,6 +764,7 @@ void ScnVm::SwapRecords(int other, int rec)
     std::swap(m_inTranslation[a], m_inTranslation[b]);
     std::swap(m_cellsOnLine[a], m_cellsOnLine[b]);
     std::swap(m_lineCells[a], m_lineCells[b]);
+    std::swap(m_utf8Record[a], m_utf8Record[b]);
     auto bytesOther = ReadBytes(other, RecordSize);
     auto bytesRec = ReadBytes(rec, RecordSize);
     WriteBytes(other, bytesRec);
@@ -1037,6 +1172,7 @@ void ScnVm::AlignLine(int rec, int surface)
     int copy = RecordAddress(index + ScratchRecords);
     CopyMemory(copy, rec, RecordSize);
     S(copy, RIndex, index + ScratchRecords);
+    m_utf8Record[size_t((index + ScratchRecords) % TextRecords)] = m_utf8Record[size_t(index % TextRecords)];
     S(copy, RFontMade, 0);
     S(copy, RX, 0);
     MeasureLine(copy);
@@ -1170,6 +1306,24 @@ void ScnVm::MeasureLine(int rec)
         int length = TakeChar(rec);
         int pitch = G(rec, RPitch);
         auto taken = CharBytes(rec, length);
+        if (IsUtf8Record(rec))
+        {
+            char32_t cp = DecodeUtf8First(taken.data(), length);
+            bool wide = IsUtf8Wide(cp);
+            int cellCount = wide ? 2 : 1;
+            m_cellsOnLine[size_t(G(rec, RIndex) % TextRecords)]++;
+            if (pitch == -1 || !wide)
+            {
+                int w = Utf8CharExtent(rec, SelectedFont(rec), taken, length).first;
+                S(rec, RX, G(rec, RX) + w);
+            }
+            else
+            {
+                S(rec, RX, G(rec, RX) + G(rec, RWidePitch) + G(rec, RSpacing) * 2);
+            }
+            S(rec, RCount, G(rec, RCount) + cellCount);
+            continue;
+        }
         NoteKind(size_t(G(rec, RIndex) % TextRecords), KindOf(taken, length));
         m_cellsOnLine[size_t(G(rec, RIndex) % TextRecords)]++;
         if (pitch == -1 || IsGaiji(taken, length))
@@ -1227,8 +1381,26 @@ void ScnVm::Tilde(int rec, int at)
 int ScnVm::TakeChar(int rec)
 {
     // Puts the character at the text pointer into [RChar] (a half-width one made full-width in "_Z"
-    // mode), moves past it and returns its length in bytes
+    // mode for CP932), moves past it and returns its length in bytes
     int p = G(rec, RPtr);
+    if (IsUtf8Record(rec))
+    {
+        uint8_t buf[4] = {};
+        int avail = 0;
+        for (; avail < 4; ++avail)
+        {
+            uint8_t c = ReadByte(p + avail);
+            buf[avail] = c;
+            if (avail > 0 && c == 0)
+                break;
+        }
+        int length = int(Text::CharByteLength(buf, size_t(std::max(1, avail)), Text::Encoding::Utf8));
+        length = std::clamp(length, 1, std::max(1, avail));
+        S(rec, RChar, 0);
+        WriteBytes(rec + 4 * RChar, buf, length);
+        S(rec, RPtr, p + length);
+        return length;
+    }
     uint8_t b = ReadByte(p);
     int length = IsLead(b) ? 2 : 1;
     S(rec, RChar, 0);
@@ -1256,8 +1428,23 @@ void ScnVm::RubyStart(int rec)
     S(rec, RX, EngineGlobal(0x5E3AA8));
     S(rec, RY, EngineGlobal(0x5E3AF4));
     int text = G(rec, RPtr), bytes = 0;
-    while (ReadByte(text + bytes) != '}' && ReadByte(text + bytes) != 0)
-        bytes++;
+    if (IsUtf8Record(rec))
+    {
+        int chars = 0;
+        while (ReadByte(text + bytes) != '}' && ReadByte(text + bytes) != 0)
+        {
+            uint8_t b = ReadByte(text + bytes);
+            int step = b < 0x80 ? 1 : (b & 0xE0) == 0xC0 ? 2 : (b & 0xF0) == 0xE0 ? 3 : (b & 0xF8) == 0xF0 ? 4 : 1;
+            bytes += step;
+            chars++;
+        }
+        bytes = chars * 2;
+    }
+    else
+    {
+        while (ReadByte(text + bytes) != '}' && ReadByte(text + bytes) != 0)
+            bytes++;
+    }
     int rubyW = G(rec, RRubyW), span;
     if (bytes == 2)
     {
@@ -1490,6 +1677,82 @@ bool ScnVm::DrawChar(int rec, int surface, bool invalidate)
 
     int length = TakeChar(rec);
     openshiina::Bytes ch = CharBytes(rec, 4);
+    const bool utf8Rec = IsUtf8Record(rec);
+    if (utf8Rec)
+    {
+        char32_t cp = DecodeUtf8First(ch.data(), length);
+        bool wide = IsUtf8Wide(cp);
+        int cellCount = wide ? 2 : 1;
+        int pitch = G(rec, RPitch);
+        int adv = 0;
+        if ((pitch == -1 && dc) || (!wide && dc))
+            adv = Utf8CharExtent(rec, font, ch, length).first;
+        else if (wide)
+            adv = G(rec, RWidePitch) + G(rec, RSpacing) * 2;
+        else
+            adv = pitch + G(rec, RSpacing);
+
+        int x = G(rec, RX);
+        int wrapRight = G(rec, RRight);
+        auto cp932Ch = Cp932KinsokuBytes(cp);
+        if (x > G(rec, RLeft) + G(rec, RIndent) && uint32_t(wrapRight) <= uint32_t(x + adv)
+            && (cp932Ch.empty() || FindIn(rec + OKinsoku2, cp932Ch)))
+        {
+            int oldX = G(rec, RX);
+            S(rec, RX, G(rec, RLeft));
+            S(rec, RPrevY, G(rec, RY));
+            S(rec, RPrevX, oldX);
+            S(rec, RY, G(rec, RY) + G(rec, RLineHeight));
+            S(rec, RX, G(rec, RX) + G(rec, RIndent));
+            S(rec, RLineStart, 1);
+        }
+        if (G(rec, RKinsoku) == 0)
+        {
+            if ((G(rec, RX) == G(rec, RLeft) || G(rec, RWrapped) != 0) && G(rec, RLineStart) != 0 && !cp932Ch.empty())
+            {
+                bool back = FindIn(rec + OKinsoku1, cp932Ch);
+                if (back)
+                {
+                    S(rec, RX, G(rec, RPrevX));
+                    S(rec, RY, G(rec, RPrevY));
+                    S(rec, RKinsoku, 1);
+                }
+                S(rec, RWrapped, 0);
+            }
+        }
+        else
+            S(rec, RKinsoku, 0);
+
+        if (dc)
+            DrawWithEffects(rec, surface, invalidate, font, ch, length);
+
+        if (G(rec, RAfterChar) != -1)
+        {
+            m_charBox[0] = G(rec, RX);
+            m_charBox[1] = G(rec, RY);
+            m_charBox[2] = G(rec, RX) + adv;
+            m_charBox[3] = G(rec, RY) + G(rec, RHeight);
+            m_charText.assign(ch.begin(), ch.begin() + std::min<ptrdiff_t>(length, ptrdiff_t(ch.size())));
+            m_slots.at(size_t(G(rec, RAfterChar))).TextRecord = G(rec, RIndex);
+            RunSlotSync(G(rec, RAfterChar));
+        }
+
+        S(rec, RX, G(rec, RX) + adv);
+        S(rec, RCount, G(rec, RCount) + cellCount);
+        S(rec, RLineStart, 0);
+        if (uint32_t(G(rec, RRight)) <= uint32_t(G(rec, RX)))
+        {
+            S(rec, RPrevX, G(rec, RX));
+            S(rec, RX, G(rec, RLeft));
+            S(rec, RPrevY, G(rec, RY));
+            S(rec, RY, G(rec, RY) + G(rec, RLineHeight));
+            S(rec, RX, G(rec, RX) + G(rec, RIndent));
+            S(rec, RLineStart, 1);
+            S(rec, RWrapped, 1);
+        }
+        return !(dc && G(rec, RWaits) != 0 && (G(rec, RWait) != 0 || G(rec, RCharDelay) != 0));
+    }
+
     std::pair<int, int> ext{0, 0};
     size_t kindAt = size_t(G(rec, RIndex) % TextRecords);
     ScnGaiji::Kind kind = KindOf(ch, length);
@@ -1636,7 +1899,7 @@ void ScnVm::FindIndent(int rec, int font, bool dc)
 void ScnVm::DrawWithEffects(int rec, int surface, bool invalidate, int font, const openshiina::Bytes& ch, int length)
 {
     // The drawing part of FUN_00432F00: background copy, shadow, edges, the character
-    auto ext = FixedOr(rec, font, ch, length);
+    auto ext = IsUtf8Record(rec) ? Utf8CharExtent(rec, font, ch, length) : FixedOr(rec, font, ch, length);
     int x = G(rec, RX), y = G(rec, RY);
     int left = x, top = y, right = x + ext.first, bottom = y + ext.second;
     int effects = G(rec, REffects);
@@ -1833,43 +2096,19 @@ void ScnVm::DrawGlyph(int rec, int, int font, int x, int y, const openshiina::By
     auto* fonts = m_host.Fonts();
     if (!fonts)
         return;
-    static const std::string drawName = "text: glyph drawn", renderName = "text: glyph made";
+    static const std::string drawName = "text: glyph drawn";
     TextTime drawTime(*this, drawName);
     int count = length & 0x7FFFFFFF;
     bool solid = G(rec, RAntialias) == 0;
+    const bool utf8Rec = IsUtf8Record(rec);
 
-    int code = count == 1 ? int(uint16_t(int16_t(int8_t(ch[0])))) : ch[0] << 8 | ch[1];
-    // v2.50: a character of 009C's pictures comes before the font's
-    const ScnGlyph* glyph = Glyph250For(G(rec, RIndex), code);
-    ScnGlyph made;
+    int code = utf8Rec
+        ? (Text::kDirectUnicodeCodeFlag | int(DecodeUtf8First(ch.data(), count)))
+        : (count == 1 ? int(uint16_t(int16_t(int8_t(ch[0])))) : ch[0] << 8 | ch[1]);
+    // v2.50: a character of 009C's pictures comes before the font's (only for 16-bit native codes)
+    const ScnGlyph* glyph = utf8Rec ? nullptr : Glyph250For(G(rec, RIndex), code);
     if (!glyph)
-    {
-        auto& cache = m_glyphs[size_t(G(rec, RIndex) % TextRecords)];
-        auto cached = cache.find(code);
-        if (cached == cache.end())
-        {
-            TextTime renderTime(*this, renderName);
-            auto request = m_fontRequests.find(font);
-            if (request == m_fontRequests.end())
-                made = fonts->Glyph(font, code);
-            else
-            {
-                auto key = std::pair(request->second, code);
-                auto known = m_madeGlyphs.find(key);
-                if (known != m_madeGlyphs.end())
-                    made = known->second;
-                else
-                {
-                    if (m_madeGlyphs.size() >= MadeGlyphsMax)
-                        m_madeGlyphs.clear();
-                    made = fonts->Glyph(font, code);
-                    m_madeGlyphs[key] = made;
-                }
-            }
-            cached = cache.emplace(code, made).first;
-        }
-        glyph = &cached->second;
-    }
+        glyph = &CachedGlyph(rec, font, code);
 
     int ascent;
     auto request = m_fontRequests.find(font);
@@ -1896,7 +2135,7 @@ void ScnVm::DrawGlyph(int rec, int, int font, int x, int y, const openshiina::By
     {
         if (layer)
             throw std::runtime_error("An opaque text background (_O) on a layer is not supported yet");
-        auto [cellW, cellH] = fonts->TextExtent(font, ch.data(), size_t(count));
+        auto [cellW, cellH] = utf8Rec ? Utf8CharExtent(rec, font, ch, count) : fonts->TextExtent(font, ch.data(), size_t(count));
         FillTextCell(rec, x, y, cellW, cellH);
     }
     int gx = glyph->OriginX + x;
@@ -2340,6 +2579,7 @@ void ScnVm::RegisterText()
         size_t index = size_t(vm.G(rec, RIndex) % TextRecords);
         vm.ReadBytes(rec, vm.m_savedRecord.data(), RecordSize);
         vm.m_savedRecordState = {vm.m_lastKind[index], vm.m_inTranslation[index], vm.m_cellsOnLine[index], vm.m_lineCells[index]};
+        vm.m_savedRecordUtf8 = vm.m_utf8Record[index];
         return 0;
     });
     Register(0x008D, [](ScnVm& vm, ScnContext& c, const ScnInstruction&) {
@@ -2349,6 +2589,7 @@ void ScnVm::RegisterText()
         vm.WriteBytes(rec, vm.m_savedRecord);
         size_t index = size_t(vm.G(rec, RIndex) % TextRecords);
         std::tie(vm.m_lastKind[index], vm.m_inTranslation[index], vm.m_cellsOnLine[index], vm.m_lineCells[index]) = vm.m_savedRecordState;
+        vm.m_utf8Record[index] = vm.m_savedRecordUtf8;
         // the record's font is back without going through its setting: no glyph of the other one stays
         vm.ClearGlyphs(rec);
         return 0;
@@ -2363,6 +2604,7 @@ void ScnVm::RegisterText()
         int snapshot = SnapshotRegion + c.TextRecord * SnapshotSize;
         vm.Write32(snapshot + SnapshotLimit, text);
         vm.CopyMemory(snapshot, rec, RecordSize);
+        vm.m_snapshotUtf8[size_t(c.TextRecord % TextRecords)] = vm.m_utf8Record[size_t(vm.G(rec, RIndex) % TextRecords)];
         return 0;
     });
     // 00A1 slot, v (FUN_004157C0): redraw the snapshot's text into the slot's text surface - what was
@@ -2390,6 +2632,7 @@ void ScnVm::RegisterText()
         vm.m_lastKind[index] = ScnGaiji::Kind::None;
         vm.m_inTranslation[index] = false;
         vm.m_cellsOnLine[index] = 0;
+        vm.m_utf8Record[index] = vm.m_snapshotUtf8[size_t(c.TextRecord % TextRecords)];
         int waits = vm.G(rec, RWaits);
         vm.S(rec, RContext, c.Slot);
         int surface = owner >= 0 && owner < Slots ? vm.m_slots[size_t(owner)].TextSurface : -1;

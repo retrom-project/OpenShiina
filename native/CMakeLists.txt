@@ -136,6 +136,7 @@ add_library(openshiina_core STATIC
     src/scripting/X86Decoder.cpp
     src/scripting/X86Routine.cpp
     src/text/Text.cpp
+    src/text/TextHook.cpp
     src/text/Unicode.cpp
     src/util/Encoding.cpp
 )
@@ -382,6 +383,9 @@ else()
     # vmcheck: synthetic bytecode VM, self-modifying cache invalidation, opcode tables, slot bounds, X86Cpu SSE2, DBCS
     add_executable(vmcheck tools/vmcheck/main.cpp)
     target_link_libraries(vmcheck PRIVATE openshiina_core)
+    # texthookcheck: RTXTTHK1 text hook parser, tag/ruby preservation, ScnGaiji directive safety, UTF-8 VM integration
+    add_executable(texthookcheck tools/texthookcheck/main.cpp)
+    target_link_libraries(texthookcheck PRIVATE openshiina_core)
     # routinecheck: the x86 routines' signatures against the C# player's (ScnTools routines)
     add_executable(routinecheck tools/routinecheck/main.cpp)
     target_link_libraries(routinecheck PRIVATE openshiina_core)
