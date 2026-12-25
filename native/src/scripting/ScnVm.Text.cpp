@@ -135,7 +135,7 @@ bool IsUtf8Wide(char32_t c)
         || (c >= 0xFE30 && c <= 0xFE6F) || (c >= 0xFF01 && c <= 0xFF60)
         || (c >= 0xFFE0 && c <= 0xFFE6) || (c >= 0x20000 && c <= 0x3FFFF)
         || c == 0x2014 || c == 0x2015 || c == 0x2018 || c == 0x2019
-        || c == 0x201C || c == 0x201D || c == 0x2026 || c == 0x2500;
+        || c == 0x201C || c == 0x201D || c == 0x2026 || c == 0x2500 || c == 0x00B7;
 }
 
 openshiina::Bytes Cp932KinsokuBytes(char32_t cp)
@@ -295,6 +295,8 @@ void ScnVm::ResetRecord(int index)
     m_fontCharSets.erase(rec);
     m_utf8Record[size_t(index % TextRecords)] = false;
     m_snapshotUtf8[size_t(index % TextRecords)] = false;
+    m_lineHasWide[size_t(index % TextRecords)] = false;
+    m_softBreakActive[size_t(index % TextRecords)] = false;
     S(rec, RIndex, index);
     S(rec, RHeight, 0x10);
     S(rec, RWeight, 400);
@@ -459,6 +461,8 @@ void ScnVm::SetText(int rec, int x, int y, int text)
     size_t index = size_t(G(rec, RIndex) % TextRecords);
     m_lastKind[index] = ScnGaiji::Kind::None;
     m_inTranslation[index] = false;
+    m_lineHasWide[index] = false;
+    m_softBreakActive[index] = false;
     m_cellsOnLine[index] = 0;
     m_utf8Record[index] = (m_utf8TextAddresses.count(text) != 0);
     if (x != -1)
@@ -762,6 +766,8 @@ void ScnVm::SwapRecords(int other, int rec)
     std::swap(m_glyphs[a], m_glyphs[b]);
     std::swap(m_lastKind[a], m_lastKind[b]);
     std::swap(m_inTranslation[a], m_inTranslation[b]);
+    std::swap(m_lineHasWide[a], m_lineHasWide[b]);
+    std::swap(m_softBreakActive[a], m_softBreakActive[b]);
     std::swap(m_cellsOnLine[a], m_cellsOnLine[b]);
     std::swap(m_lineCells[a], m_lineCells[b]);
     std::swap(m_utf8Record[a], m_utf8Record[b]);
@@ -1070,15 +1076,17 @@ void ScnVm::ControlCode(int rec, int surface)
         // and also after the Shift-JIS punctuation of one, a "”" or "…"): the text system breaks
         // those lines by their widths
         size_t index = size_t(G(rec, RIndex) % TextRecords);
-        if (m_inTranslation[index])
+        if (m_inTranslation[index] && !m_lineHasWide[index])
         {
             m_lineCells[index] = std::max(m_lineCells[index], m_cellsOnLine[index]);
             m_cellsOnLine[index] = 0;
+            m_softBreakActive[index] = true;
             if (next == '!')
                 S(rec, RPtr, code + 2);
             return;
         }
         m_cellsOnLine[index] = 0;
+        m_lineHasWide[index] = false;
         if (next == '!')
         {
             S(rec, RPtr, code + 2);
@@ -1173,6 +1181,8 @@ void ScnVm::AlignLine(int rec, int surface)
     CopyMemory(copy, rec, RecordSize);
     S(copy, RIndex, index + ScratchRecords);
     m_utf8Record[size_t((index + ScratchRecords) % TextRecords)] = m_utf8Record[size_t(index % TextRecords)];
+    m_lineHasWide[size_t((index + ScratchRecords) % TextRecords)] = m_lineHasWide[size_t(index % TextRecords)];
+    m_softBreakActive[size_t((index + ScratchRecords) % TextRecords)] = m_softBreakActive[size_t(index % TextRecords)];
     S(copy, RFontMade, 0);
     S(copy, RX, 0);
     MeasureLine(copy);
@@ -1324,8 +1334,14 @@ void ScnVm::MeasureLine(int rec)
             S(rec, RCount, G(rec, RCount) + cellCount);
             continue;
         }
-        NoteKind(size_t(G(rec, RIndex) % TextRecords), KindOf(taken, length));
-        m_cellsOnLine[size_t(G(rec, RIndex) % TextRecords)]++;
+        ScnGaiji::Kind kind = KindOf(taken, length);
+        size_t idx = size_t(G(rec, RIndex) % TextRecords);
+        NoteKind(idx, kind);
+        if (kind == ScnGaiji::Kind::Wide || (kind == ScnGaiji::Kind::None && length == 2))
+            m_lineHasWide[idx] = true;
+        else if (kind == ScnGaiji::Kind::End)
+            m_softBreakActive[idx] = false;
+        m_cellsOnLine[idx]++;
         if (pitch == -1 || IsGaiji(taken, length))
         {
             int w = G(rec, RFixedW) != 0 && !IsGaiji(taken, length) ? G(rec, RFixedW) : Extent(SelectedFont(rec), taken.data(), taken.size()).first;
@@ -1767,8 +1783,13 @@ bool ScnVm::DrawChar(int rec, int surface, bool invalidate)
         S(rec, RY, G(rec, RY) + G(rec, RLineHeight));
         S(rec, RX, G(rec, RX) + G(rec, RIndent));
         S(rec, RLineStart, 1);
+        m_lineHasWide[kindAt] = false;
     }
     NoteKind(kindAt, kind);
+    if (kind == ScnGaiji::Kind::Wide || (kind == ScnGaiji::Kind::None && length == 2))
+        m_lineHasWide[kindAt] = true;
+    else if (kind == ScnGaiji::Kind::End)
+        m_softBreakActive[kindAt] = false;
 
     // Wrap before a character that would cross the right edge and may not end a line
     int x = G(rec, RX), pitch = G(rec, RPitch);
@@ -1784,7 +1805,7 @@ bool ScnVm::DrawChar(int rec, int surface, bool invalidate)
             pitch = G(rec, RWidePitch);
         end = uint32_t(x + pitch + G(rec, RSpacing) * length);
     }
-    int wrapRight = m_inTranslation[kindAt] ? TranslationRight(rec, font) : G(rec, RRight);
+    int wrapRight = (m_inTranslation[kindAt] || m_softBreakActive[kindAt]) ? TranslationRight(rec, font) : G(rec, RRight);
     if (uint32_t(wrapRight) <= end && FindIn(rec + OKinsoku2, ch))
     {
         int oldX = G(rec, RX);
@@ -1794,6 +1815,7 @@ bool ScnVm::DrawChar(int rec, int surface, bool invalidate)
         S(rec, RY, G(rec, RY) + G(rec, RLineHeight));
         S(rec, RX, G(rec, RX) + G(rec, RIndent));
         S(rec, RLineStart, 1);
+        m_lineHasWide[kindAt] = false;
     }
     // A character that may not start a line goes back to the end of the previous one
     if (G(rec, RKinsoku) == 0)
@@ -1855,7 +1877,7 @@ bool ScnVm::DrawChar(int rec, int surface, bool invalidate)
     }
     S(rec, RCount, G(rec, RCount) + length);
     S(rec, RLineStart, 0);
-    if (uint32_t(G(rec, RRight)) <= uint32_t(G(rec, RX)))
+    if (uint32_t(wrapRight) <= uint32_t(G(rec, RX)))
     {
         S(rec, RPrevX, G(rec, RX));
         S(rec, RX, G(rec, RLeft));
@@ -1864,6 +1886,7 @@ bool ScnVm::DrawChar(int rec, int surface, bool invalidate)
         S(rec, RX, G(rec, RX) + G(rec, RIndent));
         S(rec, RLineStart, 1);
         S(rec, RWrapped, 1);
+        m_lineHasWide[kindAt] = false;
     }
     return !(dc && G(rec, RWaits) != 0 && (G(rec, RWait) != 0 || G(rec, RCharDelay) != 0));
 }
@@ -2578,7 +2601,7 @@ void ScnVm::RegisterText()
         int rec = vm.CurrentRecord(c);
         size_t index = size_t(vm.G(rec, RIndex) % TextRecords);
         vm.ReadBytes(rec, vm.m_savedRecord.data(), RecordSize);
-        vm.m_savedRecordState = {vm.m_lastKind[index], vm.m_inTranslation[index], vm.m_cellsOnLine[index], vm.m_lineCells[index]};
+        vm.m_savedRecordState = {vm.m_lastKind[index], vm.m_inTranslation[index], vm.m_lineHasWide[index], vm.m_softBreakActive[index], vm.m_cellsOnLine[index], vm.m_lineCells[index]};
         vm.m_savedRecordUtf8 = vm.m_utf8Record[index];
         return 0;
     });
@@ -2588,7 +2611,7 @@ void ScnVm::RegisterText()
         int rec = vm.CurrentRecord(c);
         vm.WriteBytes(rec, vm.m_savedRecord);
         size_t index = size_t(vm.G(rec, RIndex) % TextRecords);
-        std::tie(vm.m_lastKind[index], vm.m_inTranslation[index], vm.m_cellsOnLine[index], vm.m_lineCells[index]) = vm.m_savedRecordState;
+        std::tie(vm.m_lastKind[index], vm.m_inTranslation[index], vm.m_lineHasWide[index], vm.m_softBreakActive[index], vm.m_cellsOnLine[index], vm.m_lineCells[index]) = vm.m_savedRecordState;
         vm.m_utf8Record[index] = vm.m_savedRecordUtf8;
         // the record's font is back without going through its setting: no glyph of the other one stays
         vm.ClearGlyphs(rec);
@@ -2631,6 +2654,8 @@ void ScnVm::RegisterText()
         size_t index = size_t(vm.G(rec, RIndex) % TextRecords);
         vm.m_lastKind[index] = ScnGaiji::Kind::None;
         vm.m_inTranslation[index] = false;
+        vm.m_lineHasWide[index] = false;
+        vm.m_softBreakActive[index] = false;
         vm.m_cellsOnLine[index] = 0;
         vm.m_utf8Record[index] = vm.m_snapshotUtf8[size_t(c.TextRecord % TextRecords)];
         int waits = vm.G(rec, RWaits);

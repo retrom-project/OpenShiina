@@ -98,7 +98,7 @@ private:
     bool PairsLeft(const std::string& pair) const { return m_codes.count(pair) != 0 || int(m_codes.size()) < Codes - KeptForLetters; }
     void Speaker(const std::u32string& line, Bytes& output);
     void Plain(const std::u32string& line, Bytes& output);
-    void Message(const std::u32string& line, Bytes& output, bool end, bool protectLeadingDirective = false);
+    void Message(const std::u32string& line, Bytes& output, bool end, bool protectLeadingDirective = false, bool endOnlyIfLatin = false);
     bool TryEmitControlCode(const std::vector<std::u32string>& elements, size_t& index, Bytes& ctrl, bool& isLineBreak);
     void AddCode(const std::string& text, Bytes& output);
 };

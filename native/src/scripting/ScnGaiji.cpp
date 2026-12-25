@@ -93,7 +93,7 @@ ScnGaiji::Kind ClassifyText(const std::string& text)
     if (text == " ")
         return ScnGaiji::Kind::Space;
     std::u32string cps = Text::Utf8ToCodePoints(text);
-    if (cps.size() == 1 && IsWideCjk(cps[0]))
+    if (cps.size() == 1 && (IsWideCjk(cps[0]) || cps[0] == 0x00B7))
         return ScnGaiji::Kind::Wide;
     return ScnGaiji::Kind::Letters;
 }
@@ -243,7 +243,7 @@ Bytes ScnGaiji::Text(const std::string& text)
 Bytes ScnGaiji::MessageLine(const std::string& text, bool protectLeadingDirective)
 {
     Bytes output;
-    Message(Text::Nfc(Text::Utf8ToCodePoints(text)), output, true, protectLeadingDirective);
+    Message(Text::Nfc(Text::Utf8ToCodePoints(text)), output, true, protectLeadingDirective, /*endOnlyIfLatin=*/true);
     return output;
 }
 
@@ -505,7 +505,7 @@ bool ScnGaiji::TryEmitControlCode(const std::vector<std::u32string>& elements, s
     return true;
 }
 
-void ScnGaiji::Message(const std::u32string& line, Bytes& output, bool end, bool protectLeadingDirective)
+void ScnGaiji::Message(const std::u32string& line, Bytes& output, bool end, bool protectLeadingDirective, bool endOnlyIfLatin)
 {
     // A message line (or a speaker's): ShiinaRio inline "_" control codes stay raw ASCII; what
     // Shift-JIS has stays Shift-JIS (except ASCII, Latin punctuation on Latin lines, and a leading
@@ -604,7 +604,7 @@ void ScnGaiji::Message(const std::u32string& line, Bytes& output, bool end, bool
         }
     }
     flush();
-    if (end)
+    if (end && (!endOnlyIfLatin || latin))
         AddCode("", output);
 }
 

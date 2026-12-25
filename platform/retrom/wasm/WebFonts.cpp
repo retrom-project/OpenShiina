@@ -39,7 +39,7 @@ bool IsWideDisplayCodepoint(uint32_t c)
         || (c >= 0xFE30 && c <= 0xFE6F) || (c >= 0xFF01 && c <= 0xFF60)
         || (c >= 0xFFE0 && c <= 0xFFE6) || (c >= 0x20000 && c <= 0x3FFFF)
         || c == 0x2014 || c == 0x2015 || c == 0x2018 || c == 0x2019
-        || c == 0x201C || c == 0x201D || c == 0x2026 || c == 0x2500;
+        || c == 0x201C || c == 0x201D || c == 0x2026 || c == 0x2500 || c == 0x00B7;
 }
 
 /// Pins variable font `wght` axis to `targetWeight` (400.0 Regular) so variable fonts whose default
@@ -126,11 +126,14 @@ std::vector<std::string> ExtractFamilyNames(FT_Face face)
     };
     if (face->family_name)
         add(face->family_name);
+    if (const char* ps = FT_Get_Postscript_Name(face))
+        add(ps);
     FT_UInt count = FT_Get_Sfnt_Name_Count(face);
     for (FT_UInt k = 0; k < count; ++k)
     {
         FT_SfntName name;
-        if (FT_Get_Sfnt_Name(face, k, &name) != 0 || (name.name_id != 1 && name.name_id != 16))
+        if (FT_Get_Sfnt_Name(face, k, &name) != 0
+            || (name.name_id != 1 && name.name_id != 4 && name.name_id != 6 && name.name_id != 16))
             continue;
         std::string utf8;
         if (name.platform_id == 0 || name.platform_id == 3)
@@ -280,8 +283,19 @@ WebFonts::GlyphSource WebFonts::ProbeChar(uint32_t ch, int32_t sizePx, const cha
     req.face = (family && family[0]) ? family : "System";
     auto f = Make(req);
     GlyphSource src = GlyphSource::None;
-    (void)RenderChar(*f, ch, false, ch > 0xFF ? 0x8140 : int(ch), &src);
+    (void)RenderChar(*f, ch, f->Requested != nullptr, ch > 0xFF ? 0x8140 : int(ch), &src);
     return src;
+}
+
+int32_t WebFonts::ProbeCharAdvance(uint32_t ch, int32_t sizePx, const char* family)
+{
+    os_font_request req{};
+    req.height = sizePx > 0 ? sizePx : 16;
+    req.weight = 400;
+    req.face = (family && family[0]) ? family : "System";
+    auto f = Make(req);
+    ScnGlyph g = RenderChar(*f, ch, f->Requested != nullptr, ch > 0xFF ? 0x8140 : int(ch));
+    return int32_t(g.CellIncX);
 }
 
 bool WebFonts::FamilyCoversSc(const char* family) const
@@ -315,16 +329,20 @@ void WebFonts::ApplyMetrics(Font& font) const
 {
     font.Own = (font.Requested && (!m_fontPriority || font.Requested->CoversSc)) ? font.Requested : nullptr;
     font.ScaleX = 1.0f;
-    if (font.Own && font.Own->Ft)
+    // Metrics follow the face the script calibrated ReqHeight against: when a game requests a
+    // bundled memory font (e.g. SourceHanSansJP with cell=1480 for upem=1000), keep its
+    // units_per_EM / (ascender - descender) normalization and baseline even when font_priority
+    // switches glyph rendering to the host CJK fallback font, preventing ~1.45x oversized glyphs.
+    FT_Face metricFace = (font.Requested && font.Requested->Ft) ? font.Requested->Ft : nullptr;
+    if (metricFace)
     {
-        FT_Face ft = font.Own->Ft;
-        float units = float(std::max<FT_UShort>(1, ft->units_per_EM));
-        float cell = float(std::max<FT_Short>(1, FT_Short(ft->ascender - ft->descender)));
+        float units = float(std::max<FT_UShort>(1, metricFace->units_per_EM));
+        float cell = float(std::max<FT_Short>(1, FT_Short(metricFace->ascender - metricFace->descender)));
         font.Size = font.ReqHeight > 0 ? (font.ReqHeight * units / cell) : (font.ReqHeight < 0 ? float(-font.ReqHeight) : 16.0f);
         if (font.ReqWidth > 0)
             font.ScaleX = font.ReqWidth / (font.Size * kStandInAverageWidth);
-        font.Ascent = int(std::lround(ft->ascender * font.Size / units));
-        font.Descent = int(std::lround(-ft->descender * font.Size / units));
+        font.Ascent = int(std::lround(metricFace->ascender * font.Size / units));
+        font.Descent = int(std::lround(-metricFace->descender * font.Size / units));
         return;
     }
     float em = font.ReqHeight > 0 ? float(font.ReqHeight) : (font.ReqHeight < 0 ? float(-font.ReqHeight) : 16.0f);
@@ -421,7 +439,7 @@ void WebFonts::TextExtent(int32_t font, const uint8_t* text, int32_t length, int
             code = (code << 8) | text[++i];
         }
         bool gaiji = m_gaiji.count(code) != 0;
-        if (f.Own || gaiji || (code & Text::kDirectUnicodeCodeFlag) != 0)
+        if (f.Requested || gaiji || (code & Text::kDirectUnicodeCodeFlag) != 0)
         {
             os_glyph g{};
             Glyph(font, code, g, nullptr, 0);
@@ -479,12 +497,12 @@ ScnGlyph WebFonts::RenderCode(Font& f, int code)
     {
         uint32_t cp = static_cast<uint32_t>(code & 0x00FFFFFF);
         bool wide = IsWideDisplayCodepoint(cp);
-        bool proportional = (f.Own != nullptr) || !wide;
+        bool proportional = (f.Requested != nullptr) || !wide;
         int syntheticCode = wide ? 0x8140 : int(cp <= 0xFF ? cp : 0x41);
         return RenderChar(f, cp, proportional, syntheticCode);
     }
     char32_t cp = Text::DecodeCharCode(code);
-    return RenderChar(f, uint32_t(cp), f.Own != nullptr, code);
+    return RenderChar(f, uint32_t(cp), f.Requested != nullptr, code);
 }
 
 ScnGlyph WebFonts::RenderChar(Font& f, uint32_t ch, bool proportional, int code, GlyphSource* sourceOut)

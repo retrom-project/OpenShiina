@@ -75,7 +75,7 @@ function encodeRtxtthk1({fontPriority = true, speakers = [], byId = [], byText =
  * Builds a minimal valid TrueType (.ttf) font with a given ASCII family name and a sorted set of
  * BMP codepoints, each mapped to a visible 4-point square contour glyph.
  */
-function buildSyntheticTtf(familyName, rawCodepoints) {
+function buildSyntheticTtf(familyName, rawCodepoints, {ascender = 880, descender = -120} = {}) {
   const codepoints = [...new Set(rawCodepoints)].sort((a, b) => a - b);
   const writeU16 = (arr, off, v) => {
     arr[off] = (v >>> 8) & 0xff;
@@ -144,8 +144,8 @@ function buildSyntheticTtf(familyName, rawCodepoints) {
 
   const hhea = new Uint8Array(36);
   writeU32(hhea, 0, 0x00010000);
-  writeI16(hhea, 4, 880);
-  writeI16(hhea, 6, -120);
+  writeI16(hhea, 4, ascender);
+  writeI16(hhea, 6, descender);
   writeU16(hhea, 10, 1000);
   writeU16(hhea, 34, numGlyphs);
 
@@ -432,4 +432,25 @@ test("compiled openshiina_wasm validates RTXTTHK1, pins NotoSansSC wght=400.0, a
   for (const cp of [0x8fd9, 0x9cb7, 0x908b, 0x9062, 0x9aa4]) {
     assert.equal(probeFamily("MissingOneFont", cp), 2, `MissingOneFont must switch to host CJK System (2) for U+${cp.toString(16)}`);
   }
+
+  // 4) Metric normalization regression: a JP-only bundled font with SourceHanSansJP-like cell metrics
+  //    (upem=1000, ascender=1160, descender=-320, cell=1480) requested at height=45 (e.g. Oni ga Kuru)
+  //    must STILL normalize em = 45 * 1000 / 1480 ≈ 30.4px when font_priority=true switches glyph
+  //    rendering to host NotoSansSC (preventing ~1.45x oversized glyphs colliding in 31px cells).
+  const sourceHanLikeJp = buildSyntheticTtf("SourceHanLikeJp", [0x0041, 0x3042, 0x4e2d, 0x6f22], {
+    ascender: 1160,
+    descender: -320,
+  });
+  assert.equal(withBytes(wasm, sourceHanLikeJp, (p, n) => wasm._osi_font_add_memory(p, n)), 1);
+  assert.equal(withCString(wasm, "SourceHanLikeJp", p => wasm._osi_font_family_covers_sc(p)), 0);
+  assert.equal(
+    withCString(wasm, "SourceHanLikeJp", p => wasm._osi_font_probe_char_for_family(p, 0x9cb7, 45)),
+    2,
+    "SourceHanLikeJp must switch to host NotoSansSC under font_priority=true",
+  );
+  const adv45 = withCString(wasm, "SourceHanLikeJp", p => wasm._osi_font_probe_advance_for_family(p, 0x9cb7, 45));
+  assert.ok(
+    adv45 >= 28 && adv45 <= 32,
+    `SourceHanLikeJp height=45 must normalize to ~30px em (got cell_inc_x=${adv45}, expected 28..32)`,
+  );
 });

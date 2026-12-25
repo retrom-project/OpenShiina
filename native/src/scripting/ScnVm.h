@@ -1191,8 +1191,10 @@ private:
     // a translated line (the record's own right edge can be the screen's) ----
     std::array<ScnGaiji::Kind, TextRecords> m_lastKind{};
     std::array<bool, TextRecords> m_inTranslation{};
+    std::array<bool, TextRecords> m_lineHasWide{};
+    std::array<bool, TextRecords> m_softBreakActive{};
     std::array<int, TextRecords> m_cellsOnLine{}, m_lineCells{};
-    std::tuple<ScnGaiji::Kind, bool, int, int> m_savedRecordState{};
+    std::tuple<ScnGaiji::Kind, bool, bool, bool, int, int> m_savedRecordState{};
     // External RTXTTHK1 text hook + direct UTF-8 rendering state per text record
     std::shared_ptr<const Text::TextHook> m_textHook;
     std::unordered_map<std::string, int> m_hookStringCache;

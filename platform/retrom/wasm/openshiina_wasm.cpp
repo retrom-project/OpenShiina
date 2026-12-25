@@ -688,6 +688,13 @@ EMSCRIPTEN_KEEPALIVE int32_t osi_font_probe_char_for_family(const char* family, 
     return static_cast<int32_t>(g_fonts->ProbeChar(codepoint, sizePx, family));
 }
 
+EMSCRIPTEN_KEEPALIVE int32_t osi_font_probe_advance_for_family(const char* family, uint32_t codepoint, int32_t sizePx)
+{
+    if (!g_fonts)
+        return 0;
+    return g_fonts->ProbeCharAdvance(codepoint, sizePx, family);
+}
+
 EMSCRIPTEN_KEEPALIVE int32_t osi_font_family_covers_sc(const char* family)
 {
     if (!g_fonts)

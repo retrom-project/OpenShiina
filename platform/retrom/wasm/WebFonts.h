@@ -64,6 +64,10 @@ public:
     /// for the requested font family ("System" by default).
     GlyphSource ProbeChar(uint32_t ch, int32_t sizePx = 16, const char* family = "System");
 
+    /// Diagnostic probe returning the rendered cell advance (cell_inc_x) of a Unicode codepoint
+    /// at requested cell height `sizePx` for `family`.
+    int32_t ProbeCharAdvance(uint32_t ch, int32_t sizePx = 16, const char* family = "System");
+
     /// Diagnostic probe returning whether the loaded face matching `family` (or first system face
     /// when family is null/empty) natively covers all 24 kScCoverageProbe characters.
     bool FamilyCoversSc(const char* family = nullptr) const;

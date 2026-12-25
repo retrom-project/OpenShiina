@@ -237,6 +237,22 @@ void TestScnGaijiDirectiveProtectionAndOverflow()
     Require(g.DecodeToUtf8(dollarEncoded.data(), dollarEncoded.size(), Encoding::Cp932) == "$100美元",
             "leading '$' round-trip");
 
+    // CJK middle dot '·' (U+00B7) must be classified Kind::Wide (full-width CJK interpunct),
+    // and CJK MessageLine must NOT append a phantom 2-byte End sentinel that inflates 27-char lines.
+    int dotCode = g.CodeFor("·");
+    Require(dotCode > 0xFF && g.KindOf(dotCode) == ScnGaiji::Kind::Wide,
+            "U+00B7 middle dot must be Kind::Wide");
+    const std::string kLine3 = "「偶尔这样也不错呢……【Retrom实测】鲷鱼烧·邋遢·骤」";
+    Bytes l3Encoded = g.MessageLine(kLine3, true);
+    Require(l3Encoded.size() == 54, "27-code CJK+Retrom dialogue must stay 54 bytes (no phantom End)");
+    Require(l3Encoded[l3Encoded.size() - 2] == 0x81 && l3Encoded[l3Encoded.size() - 1] == 0x76,
+            "closing '」' (0x81 0x76) must remain the final 2 bytes of the line");
+    Bytes latinEncoded = g.MessageLine("Hello world", true);
+    Require(latinEncoded.size() >= 2
+                && ((int(latinEncoded[latinEncoded.size() - 2]) << 8) | int(latinEncoded[latinEncoded.size() - 1]))
+                       == g.End(),
+            "pure Latin MessageLine must still terminate with End sentinel for word-wrap");
+
     // Overflow capacity beyond 2820 primary slots (simulate >3000 unique non-CP932 CJK ideographs)
     ScnGaiji big;
     int allocated = 0;
@@ -475,6 +491,61 @@ void TestScnVmIntegration(const std::string& scnOpsDir)
     // '：' in '增量测试：邋遢骤' hits ScnVm's m_madeGlyphs cache from '选择一：鲷鱼烧'.
     Require(drawnUtf8.find("增量测试邋遢骤") != std::string::npos,
             "00A0/00A1 incremental redraw must render direct UTF-8 cleanly");
+
+    // 3) Mixed CJK+ASCII soft-break regression:
+    //    When START.SCN inserts `_r` right after embedded ASCII ("【Retrom_r实测】") on a CJK line,
+    //    ScnVm MUST execute `_r` (advancing Y by RLineHeight) instead of swallowing it, while a
+    //    pure Latin line ("Hello world_rnext") MUST still swallow `_r` (Y unchanged).
+    ScnVm wrapVm(opcodes, host);
+    wrapVm.MakePages();
+    const std::string kWrapRaw = Text::Utf8ToCp932("行1\r\n行2\r\n");
+    host.Files["WRAP.TXT"] = Bytes(kWrapRaw.begin(), kWrapRaw.end());
+    Bytes wrapHookBytes = TextHook::Encode(
+        true,
+        {},
+        {
+            {"WRAP.TXT:1", "在澄澈湛蓝的天空中，桃色的花瓣显得格外醒目……【Retrom_r实测】鲷鱼烧·邋遢·骤。"},
+            {"WRAP.TXT:2", "Hello world_rnext"},
+        },
+        {});
+    auto wrapHook = TextHook::Parse(wrapHookBytes.data(), wrapHookBytes.size());
+    Require(wrapHook.has_value(), "wrapHook must parse");
+    wrapVm.SetTextHook(std::make_shared<TextHook>(std::move(*wrapHook)));
+
+    Bytes wrapTxt;
+    Require(wrapVm.ReadScriptFile("WRAP.TXT", wrapTxt), "ReadScriptFile WRAP.TXT");
+    std::string wrapStr(wrapTxt.begin(), wrapTxt.end());
+    size_t sep = wrapStr.find("\r\n");
+    Require(sep != std::string::npos, "WRAP.TXT must contain CRLF separator");
+    Bytes cjkBreakLine(wrapTxt.begin(), wrapTxt.begin() + std::ptrdiff_t(sep));
+    cjkBreakLine.push_back(0);
+    size_t sep2 = wrapStr.find("\r\n", sep + 2);
+    Require(sep2 != std::string::npos, "WRAP.TXT line 2 CRLF");
+    Bytes latinBreakLine(wrapTxt.begin() + std::ptrdiff_t(sep + 2), wrapTxt.begin() + std::ptrdiff_t(sep2));
+    latinBreakLine.push_back(0);
+
+    int addrCjkBreak = wrapVm.AllocateCopy(cjkBreakLine);
+    int addrLatinBreak = wrapVm.AllocateCopy(latinBreakLine);
+    int addrResetPos = wrapVm.AllocateCopy(Bytes{'_', 'x', '0', '_', 'y', '0', '_', 'R', '4', '0', '_', 'l', '1', '3', '1', '9', 0});
+
+    Bytes wrapMod;
+    // Draw mixed CJK+ASCII line with `_r` right after "Retrom" -> read (x, y) into g[0], g[1]
+    AppendU16(wrapMod, 0x0084); AppendImm(wrapMod, 0); AppendImm(wrapMod, uint32_t(addrResetPos));
+    AppendU16(wrapMod, 0x0084); AppendImm(wrapMod, 0); AppendImm(wrapMod, uint32_t(addrCjkBreak));
+    AppendU16(wrapMod, 0x0079); AppendGlobal(wrapMod, 0); AppendGlobal(wrapMod, 1);
+    // Draw pure Latin line with `_r` -> read (x, y) into g[2], g[3]
+    AppendU16(wrapMod, 0x0084); AppendImm(wrapMod, 0); AppendImm(wrapMod, uint32_t(addrResetPos));
+    AppendU16(wrapMod, 0x0084); AppendImm(wrapMod, 0); AppendImm(wrapMod, uint32_t(addrLatinBreak));
+    AppendU16(wrapMod, 0x0079); AppendGlobal(wrapMod, 2); AppendGlobal(wrapMod, 3);
+    AppendU16(wrapMod, 0x0000); AppendImm(wrapMod, 1);
+    host.Files["WRAP.SCN"] = wrapMod;
+
+    Require(wrapVm.LoadModule(0, "WRAP.SCN", true), "LoadModule WRAP.SCN");
+    wrapVm.RunFrame(100);
+    int cjkEndY = wrapVm.Read32(wrapVm.GAddress(1));
+    int latinEndY = wrapVm.Read32(wrapVm.GAddress(3));
+    Require(cjkEndY >= 40, "mixed CJK+ASCII line must execute `_r` after Retrom instead of swallowing it");
+    Require(latinEndY == 0, "pure Latin line must still swallow soft `_r` break for word wrapping");
 }
 
 } // namespace
